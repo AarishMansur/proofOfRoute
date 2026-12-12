@@ -37,7 +37,31 @@ Every checklist item includes:
 
 Refusals are not hidden. Unsupported claims move to a separate **refused** list with the failed checks visible, and an out-of-scope request produces no checklist at all.
 
-The app also ships a deliberately ungrounded **baseline agent** that answers from model memory. Its output goes through the exact same verifier, so the comparison is controlled: the only difference is retrieval and the refusal behaviour.
+The app also ships a deliberately lossy **baseline agent**. It runs the same planner, retrieval, and extractor as the evidence-first agent, but its internal handoff keeps the display text and silently drops the document id, section id, verbatim quote, and requirement key. Its output goes through the exact same verifier, so the comparison isolates one variable: provenance loss.
+
+---
+
+## One shared pipeline, one lossy handoff
+
+Both agents run the same seven stages:
+
+```
+request → planner → source retrieval → claim extraction
+        → provenance handoff → verifier → finalizer
+```
+
+The planner and extractor are model calls (or the deterministic synthetic provider). Retrieval, the handoff, the verifier, and the finalizer are ordinary code. The only intentional difference is the handoff:
+
+| Stage | Baseline | Evidence-first |
+| --- | --- | --- |
+| Planner | same plan and requirement keys | same plan and requirement keys |
+| Source retrieval | same corpus search | same corpus search |
+| Claim extraction | same extractor output | same extractor output |
+| **Provenance handoff** | **display packet: requirement and source title only; drops `doc_id`, `section_id`, `quote`, `requirement_key`** | **lossless round-trip of the full structured claim** |
+| Verifier | same six checks | same six checks |
+| Finalizer | shows every audited item, including unsupported ones | presents verified items, refuses unsupported ones |
+
+The baseline finalizer can still resolve a source title to a document id, so the checklist looks sourced. It cannot recover the section id or the verbatim quote, so the shared verifier has nothing to confirm. That is the bug the trace is built to expose: the evidence was retrieved, but it did not survive the handoff.
 
 ---
 
@@ -65,28 +89,33 @@ In evidence-first mode, `UNSUPPORTED` claims are removed from the checklist, sho
 
 ## Benchmark
 
-The benchmark is not a scoring script over pre-baked output. It calls the same `run_agent`, the same verifier, and the same web app, then writes every case into **one Sentry trace**.
+The benchmark is not a scoring script over pre-baked output. It calls the same `run_agent` — same planner, retrieval, extractor, handoff, and verifier — and the same web app, then writes every case into **one Sentry trace**.
 
-Verified local result on 11 December 2026:
+Verified local result on 12 December 2026:
 
 | Metric | Baseline | Evidence-first |
 | --- | ---: | ---: |
-| Cases passed | **0 / 10** | **10 / 10** |
-| Required-key coverage | **19.9%** | **100%** |
-| Grounding rate (verified / claims) | **21.2%** | **70.6%** |
-| Unsupported claims shown | **23** | **0** |
-| Refusal accuracy | **0%** | **100%** |
-| Overconfidence gap | **0.85** | **0.54** |
-| Claims audited | **80** | **51** |
+| Cases passed | **5 / 10** | **10 / 10** |
+| Required-key coverage | **0.0%** | **100%** |
+| Grounding rate (verified / claims) | **0.0%** | **70.6%** |
+| Unsupported claims shown | **51** | **0** |
+| Refusal accuracy | **100%** | **100%** |
+| Overconfidence gap | **0.79** | **0.54** |
+| Claims audited | **51** | **51** |
+| Passages retrieved | **148** | **148** |
+| Claims extracted | **51** | **51** |
+| Provenance preserved / lost | **0 / 46** | **46 / 0** |
 
-The full run produced **212 spans in one trace** in about **134 ms**, using the deterministic synthetic provider.
+The full run produced **233 spans in one trace** in about **115 ms**, using the deterministic synthetic provider.
+
+Both agents retrieve the same 148 passages and extract the same 51 candidate claims, so the difference is not retrieval quality or generation quality. The baseline handoff preserves provenance for 0 of the 46 source-backed claims; the evidence-first handoff preserves all 46. The five baseline passes are the five refusal cases: it refuses the same out-of-scope requests, but every in-scope checklist it presents is unverifiable.
 
 Why the baseline loses:
 
-- it has no retrieval, so it mixes real passages with fabricated citations;
-- it cites a superseded revision as current;
-- it adds plausible requirements that appear nowhere in the corpus;
-- it never refuses an out-of-scope request.
+- its handoff drops the section id and verbatim quote the verifier needs;
+- the finalizer resolves source titles but cannot recover the evidence behind them;
+- every in-scope baseline claim is therefore `UNSUPPORTED`, while the checklist still looks complete;
+- the five baseline passes are only the refusal cases.
 
 The evidence-first agent still surfaces difficult cases — stale revisions and non-primary guidance stay visible with warnings — but it never presents an unsupported requirement as verified.
 
@@ -139,7 +168,7 @@ Useful commands:
 ```bash
 python seed_data.py            # idempotent; skips existing data
 python seed_data.py --reset    # wipe corpus, runs, and trace mirror
-pytest -q                      # 56 tests
+pytest -q                      # 60 tests
 python -m compileall app       # byte-compile check
 ```
 
@@ -182,17 +211,22 @@ Set `SENTRY_DSN` in `.env`, restart the app, and run a checklist. The UI pill ch
 
 ```
 gen_ai.invoke_agent              invoke_agent ProofRoute Evidence Agent   (root)
+├─ gen_ai.chat                   chat proofroute-synthetic-planner
 ├─ gen_ai.execute_tool           execute_tool search_synthetic_corpus
 ├─ gen_ai.execute_tool           execute_tool check_request_scope
-├─ gen_ai.chat                   chat proofroute-synthetic-v1
+├─ gen_ai.chat                   chat proofroute-synthetic-extractor
+├─ gen_ai.execute_tool           execute_tool handoff_provenance
 ├─ gen_ai.execute_tool           execute_tool audit_claims
 │  ├─ gen_ai.execute_tool        execute_tool verify_claim_evidence  C1
 │  ├─ gen_ai.execute_tool        execute_tool verify_claim_evidence  C2
 │  └─ … one span per audited claim
-└─ (root attributes)             counts, grounding, coverage, confidence
+├─ gen_ai.execute_tool           execute_tool finalize_answer
+└─ (root attributes)             counts, grounding, coverage, confidence, handoff mode
 ```
 
-A refusal trace stops early: the scope-guard span records why, the root span gets `proofroute.answer.refused=true`, and no model call or claim spans are created.
+A refusal trace stops early: the scope-guard span records why, the root span gets `proofroute.answer.refused=true`, and no extraction, handoff, or claim spans are created.
+
+The baseline and evidence-first traces have the same shape except for one span. `execute_tool handoff_provenance` is an error in the baseline trace, with `proofroute.handoff.fields_dropped` listing the four lost fields; in the evidence-first trace it completes normally with `provenance_preserved=46` and no dropped fields. That contrast is the point of the demo.
 
 ### Attributes that make the trace useful
 
@@ -201,10 +235,15 @@ A refusal trace stops early: the scope-guard span records why, the root span get
 | `gen_ai.operation.name` | `invoke_agent`, `execute_tool`, or `chat`. |
 | `gen_ai.agent.name` | Evidence Agent, Baseline Agent, Comparison, or Benchmark. |
 | `gen_ai.request.model` / `gen_ai.provider.name` | Model and provider actually used. |
-| `gen_ai.tool.name` | Retrieval, scope guard, or verifier. |
+| `gen_ai.tool.name` | Retrieval, scope guard, handoff, verifier, or finalizer. |
 | `gen_ai.usage.input_tokens` / `output_tokens` | Token usage per chat span and run total. |
 | `gen_ai.input.messages` / `gen_ai.output.messages` | Optional content capture (`PROOFROUTE_TRACE_CONTENT`). |
 | `proofroute.mode` | `evidence_first`, `baseline`, `compare`, or `benchmark`. |
+| `proofroute.pipeline.shared` / `proofroute.pipeline.stages` | Confirms both agents ran the same pipeline. |
+| `proofroute.handoff.mode` | `provenance_preserved` or `lossy_display_packet`. |
+| `proofroute.handoff.provenance_preserved` / `provenance_lost` | Claims whose structured evidence survived or was dropped. |
+| `proofroute.handoff.fields_dropped` | The fields the baseline handoff silently lost. |
+| `proofroute.extraction.claims` / `with_provenance` | Extractor output before the handoff. |
 | `proofroute.claim.id` | Claim identifier, e.g. `C4`. |
 | `proofroute.claim.status` | `VERIFIED`, `UNSUPPORTED`, `STALE`, or `NEEDS_REVIEW`. |
 | `proofroute.checks.failed` | Names of the evidence checks that failed. |
@@ -229,6 +268,7 @@ Verification failures are not only span attributes:
 
 - **Baseline unsupported claim** → error issue, fingerprint grouped per task.
 - **Evidence-first guardrail block** → warning issue, same grouping but a different fingerprint.
+- **Baseline provenance loss** → warning issue grouped by task, with the dropped fields attached; the handoff span is also marked as an error.
 - **Out-of-scope refusal** → warning with the retrieval reason and uncovered terms.
 - **Benchmark regression** → error if evidence-first drops below 90% pass rate, misses a refusal, or presents an unsupported claim.
 
@@ -239,7 +279,9 @@ Sentry metrics emitted by the pipeline:
 - `proofroute.refusals` (count by reason)
 - `proofroute.run_duration` (distribution)
 - `proofroute.benchmark.pass_rate`, `proofroute.benchmark.coverage`,
-  `proofroute.benchmark.presented_unsupported`
+  `proofroute.benchmark.presented_unsupported`,
+  `proofroute.benchmark.provenance_preserved_baseline`, and
+  `proofroute.benchmark.provenance_preserved_evidence`
 
 ### The local trace mirror
 
@@ -258,12 +300,15 @@ Browser (HTML/CSS/JS)
 FastAPI app/main.py ── PII guard ── SQLite corpus
         │
         ▼
-agent.run_agent
-        ├─ evidence_first
-        │    retrieval tool → scope guard → model extraction
-        │    → one verifier span per claim → checklist + refusals
-        └─ baseline
-             model memory → same verifier → checklist
+agent.run_agent  (one shared pipeline)
+        ├─ planner
+        ├─ source retrieval
+        ├─ claim extraction
+        ├─ provenance handoff
+        │    ├─ evidence_first: lossless structured provenance
+        │    └─ baseline: lossy display packet (drops doc_id, section_id, quote, requirement_key)
+        ├─ verifier (same six checks, one span per claim)
+        └─ finalizer (present or refuse, by mode)
         │
         ▼
 telemetry.py ── Sentry spans, issues, metrics
@@ -275,17 +320,17 @@ telemetry.py ── Sentry spans, issues, metrics
 | Path | Responsibility |
 | --- | --- |
 | `app/main.py` | FastAPI routes, PII guard, security headers, static app. |
-| `app/agent.py` | Both agent paths, refusal handling, coverage, confidence, summary. |
+| `app/agent.py` | Shared pipeline, planner, lossy and lossless handoffs, verifier call, finalizer, refusal handling, coverage, confidence. |
 | `app/retrieval.py` | Deterministic BM25-like retrieval and scope guard. |
 | `app/verifier.py` | The six evidence checks and the four-status taxonomy. |
-| `app/synthetic.py` | Deterministic stand-in that simulates baseline and extractor behaviour. |
+| `app/synthetic.py` | Deterministic planner and extractor stand-ins used by both agents. |
 | `app/llm.py` | OpenAI-compatible client with synthetic fallback. |
 | `app/telemetry.py` | Sentry spans, metrics, grouped issues, local mirror. |
-| `app/benchmark.py` | Ten-case benchmark inside one trace. |
+| `app/benchmark.py` | Ten-case benchmark inside one trace, with retrieval and provenance aggregates. |
 | `app/seed.py` | Fictional Atlasia corpus and benchmark cases. |
 | `app/db.py` | SQLite schema, run persistence, trace hydration. |
 | `app/static/` | Single-page interface, waterfall, document viewer. |
-| `tests/` | 56 tests over retrieval, verification, PII, agents, benchmark, API. |
+| `tests/` | 60 tests over retrieval, verification, PII, agents, benchmark, API. |
 
 ---
 
@@ -364,8 +409,8 @@ The suite uses a throwaway SQLite database and the deterministic provider, so it
 - all four verifier statuses plus section mismatch, missing document, short quote, added numbers, and optional guidance;
 - retrieval scope guard, refusal paths, and required-key coverage for every task;
 - PII detection and false-positive handling (including ISO dates);
-- evidence-first and baseline counts, trace span taxonomy, unique trace ids, and whole-run refusal;
-- the benchmark quality bar and 212-span trace;
+- evidence-first and baseline counts, shared retrieval and extraction, lossy vs lossless handoff, trace span taxonomy, unique trace ids, and whole-run refusal;
+- the benchmark quality bar and 233-span trace;
 - API smoke tests, security headers, run history, trace lookup, and benchmark persistence.
 
 ---
@@ -373,7 +418,7 @@ The suite uses a throwaway SQLite database and the deterministic provider, so it
 ## Limitations
 
 - Retrieval is transparent lexical scoring, not embeddings; it is tuned for this small corpus.
-- The synthetic provider is a deterministic simulation of two model behaviours, not a real LLM. Set `LLM_PROVIDER=openai` to use a real endpoint; the verifier does not change.
+- The synthetic provider is a deterministic simulation of a planner and an extractor, not a real LLM. Set `LLM_PROVIDER=openai` to use a real endpoint; the pipeline and the verifier do not change.
 - SQLite and the local trace mirror are for demonstration. Use Sentry as the observability backend and a real database for production.
 - The 18-month freshness window and `0.28` scope threshold are policy choices, not universal truths.
 - This is not legal, immigration, tax, or government advice.
