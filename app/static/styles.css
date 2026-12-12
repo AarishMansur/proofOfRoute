@@ -468,6 +468,13 @@ svg { width: 1.15em; height: 1.15em; display: inline-block; vertical-align: -0.1
 .claim-origin { margin-left: auto; font-size: 9.5px; color: var(--faint); font-family: var(--mono); }
 .check-req { font-size: 14.2px; line-height: 1.4; margin-top: 9px; font-weight: 600; letter-spacing: -0.015em; }
 .check-reason { color: var(--muted); font-size: 11.8px; margin-top: 4px; }
+.claim-provenance-note {
+  display: flex; align-items: flex-start; gap: 6px; margin-top: 7px;
+  color: var(--red); font-size: 10.8px; line-height: 1.45;
+  background: var(--red-soft); border: 1px solid rgba(255, 128, 149, 0.2);
+  border-radius: 7px; padding: 6px 9px;
+}
+.claim-provenance-note svg { width: 11px; height: 11px; flex: 0 0 auto; margin-top: 2px; }
 .evidence-box {
   margin-top: 11px; border: 1px solid rgba(151, 167, 196, 0.11); border-radius: 9px;
   background: rgba(5, 9, 18, 0.55); overflow: hidden;
