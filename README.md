@@ -62,3 +62,42 @@ A claim is only `VERIFIED` when all six checks pass:
 In evidence-first mode, `UNSUPPORTED` claims are removed from the checklist, shown in the refused list, and emitted as a grouped Sentry warning. In baseline mode they stay visible — and are emitted as a Sentry error, because a user was shown an unsupported claim.
 
 ---
+
+## Benchmark
+
+The benchmark is not a scoring script over pre-baked output. It calls the same `run_agent`, the same verifier, and the same web app, then writes every case into **one Sentry trace**.
+
+Verified local result on 11 December 2026:
+
+| Metric | Baseline | Evidence-first |
+| --- | ---: | ---: |
+| Cases passed | **0 / 10** | **10 / 10** |
+| Required-key coverage | **19.9%** | **100%** |
+| Grounding rate (verified / claims) | **21.2%** | **70.6%** |
+| Unsupported claims shown | **23** | **0** |
+| Refusal accuracy | **0%** | **100%** |
+| Overconfidence gap | **0.85** | **0.54** |
+| Claims audited | **80** | **51** |
+
+The full run produced **212 spans in one trace** in about **134 ms**, using the deterministic synthetic provider.
+
+Why the baseline loses:
+
+- it has no retrieval, so it mixes real passages with fabricated citations;
+- it cites a superseded revision as current;
+- it adds plausible requirements that appear nowhere in the corpus;
+- it never refuses an out-of-scope request.
+
+The evidence-first agent still surfaces difficult cases — stale revisions and non-primary guidance stay visible with warnings — but it never presents an unsupported requirement as verified.
+
+### Reproduce it
+
+From the web UI, open **Benchmark → Run benchmark**. Or call the API:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/benchmark
+```
+
+The latest saved run is available at `GET /api/benchmark/latest`, including the complete span list.
+
+---
