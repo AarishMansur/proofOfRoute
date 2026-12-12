@@ -7,6 +7,7 @@ from datetime import date
 
 from app import telemetry
 from app.agent import DISCLAIMER, PIPELINE_STAGES, run_agent
+from app.config import settings
 
 AS_OF = date(2026, 12, 11)
 PASSPORT_QUERY = "Create a checklist for renewing my passport."
@@ -165,6 +166,42 @@ def test_each_run_gets_its_own_trace_id(conn):
     assert first.trace_id != second.trace_id
     assert len(first.trace_id) == 32
     assert len(second.trace_id) == 32
+
+
+def test_each_session_gets_a_conversation_and_user_identity(conn):
+    _, first = _run(conn)
+    _, second = _run(conn)
+
+    assert first.conversation_id.startswith("conv_")
+    assert first.conversation_id != second.conversation_id
+    assert first.user_id == settings.demo_user_id
+
+
+def test_session_accepts_an_explicit_conversation_and_user():
+    session = telemetry.new_session(
+        kind="test",
+        query=PASSPORT_QUERY,
+        task_id="passport_renewal",
+        mode="evidence_first",
+        conversation_id="conv_explicit_123",
+        user_id="user_explicit_123",
+    )
+
+    assert session.conversation_id == "conv_explicit_123"
+    assert session.user_id == "user_explicit_123"
+
+
+def test_every_gen_ai_span_carries_the_conversation_id(conn):
+    _, session = _run(conn)
+    ai_spans = [
+        span for span in telemetry.public_spans(session) if span["op"].startswith("gen_ai.")
+    ]
+
+    assert ai_spans
+    assert all(
+        span["attributes"]["gen_ai.conversation.id"] == session.conversation_id
+        for span in ai_spans
+    )
 
 
 def test_trace_contains_agent_tool_and_verification_spans(conn):
