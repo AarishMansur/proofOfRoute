@@ -80,6 +80,7 @@ class Claim:
     source_title: str | None = None
     requirement_key: str | None = None
     origin: str = "model"
+    provenance_note: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
