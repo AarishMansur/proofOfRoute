@@ -7,6 +7,42 @@ from app.agent import DISCLAIMER
 PASSPORT_QUERY = "Create a checklist for renewing my passport."
 
 
+def test_sentry_log_helper_sends_only_primitive_attributes(monkeypatch):
+    from types import SimpleNamespace
+    from app import telemetry
+
+    calls = {}
+
+    def info(message, *, attributes):
+        calls["message"] = message
+        calls["attributes"] = attributes
+
+    monkeypatch.setattr(telemetry, "SENTRY_AVAILABLE", True)
+    monkeypatch.setattr(
+        telemetry,
+        "sentry_sdk",
+        SimpleNamespace(logger=SimpleNamespace(info=info)),
+    )
+    monkeypatch.setattr(
+        telemetry,
+        "settings",
+        SimpleNamespace(sentry_enabled=True),
+    )
+
+    telemetry.capture_log(
+        "info",
+        "ProofRoute test completed",
+        attributes={
+            "task_id": "passport",
+            "duration_ms": 42,
+            "metadata": {"query": "private"},
+        },
+    )
+
+    assert calls["message"] == "ProofRoute test completed"
+    assert calls["attributes"] == {"task_id": "passport", "duration_ms": 42}
+
+
 def test_healthz_reports_a_seeded_corpus(client):
     response = client.get("/healthz")
 
@@ -122,15 +158,24 @@ def test_compare_endpoint_shows_both_agents_in_one_trace(client):
     assert response.status_code == 200
     data = response.json()
     answer = data["answer"]
-    assert answer["baseline"]["counts"]["UNSUPPORTED"] == 3
+    assert answer["baseline"]["counts"]["UNSUPPORTED"] == 11
+    assert answer["baseline"]["counts"]["VERIFIED"] == 0
     assert answer["evidence_first"]["counts"]["VERIFIED"] == 8
     comparison = answer["comparison"]
-    assert comparison["unsupported_presented_baseline"] == 3
+    assert comparison["unsupported_presented_baseline"] == 11
     assert comparison["refused_evidence"] == 1
     assert comparison["coverage_evidence"] == 1.0
+    assert comparison["provenance_preserved_baseline"] == 0
+    assert comparison["provenance_preserved_evidence"] == 10
+    assert comparison["handoff_fields_dropped_baseline"] == [
+        "doc_id",
+        "section_id",
+        "quote",
+        "requirement_key",
+    ]
     assert answer["baseline"]["refused"] is False
     assert answer["evidence_first"]["refused"] is False
-    assert len(data["spans"]) >= 28
+    assert len(data["spans"]) >= 36
 
     trace_id = data["trace_id"]
     trace = client.get(f"/api/traces/{trace_id}")
