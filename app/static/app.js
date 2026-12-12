@@ -10,7 +10,7 @@
     tasks: [],
     documents: [],
     cases: [],
-    mode: "evidence_first",
+    mode: "after",
     taskId: null,
     run: null,
     span: null,
@@ -41,7 +41,8 @@
     claim_adds_no_details: "no extras",
     quote_is_mandatory: "mandatory",
     source_current: "current",
-    source_authoritative: "primary"
+    source_authoritative: "primary",
+    receipt_complete: "receipt"
   };
 
   var SPAN_ICONS = {
@@ -104,7 +105,8 @@
   }
 
   function modeLabel(mode) {
-    if (mode === "evidence_first") { return "evidence-first"; }
+    if (mode === "evidence_first" || mode === "after") { return "after"; }
+    if (mode === "baseline" || mode === "before") { return "before"; }
     if (mode === "compare") { return "compare"; }
     if (mode === "benchmark") { return "benchmark"; }
     return mode || "run";
@@ -339,6 +341,40 @@
       '<div class="meter ' + kind + low + '"><i style="width:' + (number * 100).toFixed(1) + '%"></i></div></div>';
   }
 
+  function shortHash(value) {
+    if (!value) { return "missing"; }
+    var text = String(value);
+    return text.length > 22 ? text.slice(0, 22) + "…" : text;
+  }
+
+  function receiptPanel(item) {
+    var evidence = item.evidence || {};
+    var source = item.source || {};
+    var claim = item.claim || {};
+    var receipt = evidence.receipt || claim.receipt || null;
+    if (!receipt) { return ""; }
+    var missing = receipt.missing_fields || [];
+    var rows = [
+      ["Source ID", receipt.source_id || source.doc_id || "missing"],
+      ["Revision", receipt.source_version || source.revision || "—"],
+      ["Section", receipt.section_id || evidence.section_id || "missing"],
+      ["Evidence hash", shortHash(receipt.evidence_hash)],
+      ["Recomputed hash", shortHash(receipt.recomputed_hash)],
+      ["Hash match", receipt.hash_matches ? "yes" : "no"],
+      ["Effective", receipt.effective_date ? fmtDate(receipt.effective_date) : "—"],
+      ["Freshness", receipt.freshness || source.lifecycle || "unknown"],
+      ["Missing fields", missing.length ? missing.join(", ") : "none"]
+    ];
+    return '<div class="receipt-panel"><div class="receipt-title"><span>Claim receipt</span>' +
+      '<span class="mini-badge ' + (receipt.complete ? "primary" : "superseded") + '">' +
+      (receipt.complete ? "complete" : "incomplete") + "</span></div>" +
+      '<div class="receipt-grid">' +
+      rows.map(function (row) {
+        return '<span class="receipt-key">' + esc(row[0]) + '</span><span class="receipt-val">' + esc(row[1]) + "</span>";
+      }).join("") +
+      "</div></div>";
+  }
+
   function checkCard(item) {
     var status = item.status || "NEEDS_REVIEW";
     var slug = STATUS_SLUG[status] || "review";
@@ -410,6 +446,7 @@
       (provenanceNote ? '<p class="claim-provenance-note">' + icon("i-x") + esc(provenanceNote) + "</p>" : "") +
       '<div class="evidence-box">' + sourceRow + quoteHtml +
       '<div class="check-row">' + chips + "</div></div>" +
+      receiptPanel(item) +
       '<div class="conf-pair">' + meter("Asserted", item.asserted_confidence, "asserted") + meter("Evidence", item.evidence_confidence, "evidence") + "</div>" +
       '<p class="claim-details-meta" style="margin-top:7px;color:var(--faint);font-size:9.6px;font-family:var(--mono)">' + esc(gapText) + "</p>" +
       newer +
@@ -458,6 +495,45 @@
       '<ul>' + rules.map(function (rule) { return "<li>" + esc(rule) + "</li>"; }).join("") + "</ul>" +
       '<div class="policy-foot">freshness ' + esc(data.freshness_months || 18) + " months · synthetic corpus" +
       (data.min_scope_confidence !== undefined ? " · scope " + pct(data.min_scope_confidence) : "") + "</div></section>";
+  }
+
+  function provenanceFlowCard(answer) {
+    var pipeline = (answer.provenance || {}).pipeline || {};
+    var handoff = pipeline.handoff || {};
+    var extraction = pipeline.extraction || {};
+    var retrieval = (answer.provenance || {}).retrieval || {};
+    var counts = answer.counts || {};
+    var refused = (answer.refused_items || []).length;
+    var before = answer.mode === "baseline";
+    function flowRow(label, value, state) {
+      return '<div class="flow-row"><span class="flow-dot ' + state + '"></span><span class="flow-label">' +
+        esc(label) + '</span><span class="flow-value">' + esc(value) + "</span></div>";
+    }
+    return '<section class="block"><div class="block-head"><div class="block-title">' + icon("i-route") +
+      "Provenance flow</div></div>" +
+      '<div class="block-body flow-body">' +
+      flowRow("Planner receipt", "complete", "ok") +
+      flowRow("Source retrieval", "successful · " + esc(retrieval.section_count || 0) + " passages", "ok") +
+      flowRow("Claim extraction", "successful · " + esc(extraction.claims || 0) + " claims", "ok") +
+      (before
+        ? flowRow("Handoff", "evidence hash lost · " + esc(handoff.provenance_lost || 0) + " receipts incomplete", "bad") +
+          flowRow("Verification", "incomplete receipt · 0 verified", "bad") +
+          flowRow("Finalizer", "continued anyway", "bad") +
+          flowRow("Result", "polished but unauditable", "bad")
+        : flowRow("Handoff", "validated · " + esc(handoff.provenance_preserved || 0) + " receipts kept", "ok") +
+          flowRow(
+            "Verification",
+            refused ? "blocked " + plural(refused, "claim") : "passed",
+            refused ? "warn" : "ok"
+          ) +
+          flowRow("Finalizer", "safe · unverifiable claims withheld", "ok") +
+          flowRow(
+            "Result",
+            esc(counts.VERIFIED || 0) + " verified" +
+              (counts.NEEDS_REVIEW ? " · " + esc(counts.NEEDS_REVIEW) + " needs review" : ""),
+            "ok"
+          )) +
+      "</div></section>";
   }
 
   function provenanceCard(answer) {
@@ -525,10 +601,10 @@
       var handoff = pipeline.handoff || {};
       var retrieval = (answer.provenance || {}).retrieval || {};
       if (handoff.mode === "lossy_display_packet") {
-        return banner("bad", plural(counts.UNSUPPORTED, "unverifiable claim") + " shown as requirements",
-          "The baseline retrieved " + esc(retrieval.section_count || 0) + " passages and extracted " +
+        return banner("bad", "UNVERIFIABLE CHECKLIST PRODUCED — " + plural(counts.UNSUPPORTED, "unverifiable claim") + " shown as requirements",
+          "The agent completed successfully, but provenance was lost during handoff. The before version retrieved " + esc(retrieval.section_count || 0) + " passages and extracted " +
           esc(extraction.claims || 0) + " requirements, then its provenance handoff dropped " +
-          esc((handoff.fields_dropped || []).join(", ")) + ". The finalizer recovered " +
+          esc((handoff.fields_dropped || []).join(", ")) + " and the evidence hash. The finalizer recovered " +
           esc(handoff.doc_ids_recovered_by_title || 0) + " source titles but no verbatim quotes, so the shared verifier could not confirm any item.");
       }
       if (counts.STALE) {
@@ -545,11 +621,11 @@
       var cautions = [];
       if (counts.STALE) { cautions.push(plural(counts.STALE, "stale item")); }
       if (counts.NEEDS_REVIEW) { cautions.push(plural(counts.NEEDS_REVIEW, "item") + " needing review"); }
-      return banner("good", plural(refused, "unsupported claim") + " withheld",
-        "The evidence gate removed these from the checklist and surfaced them as refusals. " +
+      return banner("good", "CLAIM BLOCKED SAFELY — " + plural(refused, "unsupported claim") + " withheld",
+        "The claim did not have a complete evidence receipt (or failed verification), so the evidence gate removed these from the checklist and surfaced them as refusals. " +
         (cautions.length
           ? cautions.join(" and ") + " remain visible with warnings."
-          : "Every presented item passed all six checks."));
+          : "Every presented item passed the evidence checks."));
     }
     if (counts.STALE || counts.NEEDS_REVIEW) {
       var issues = [];
@@ -632,7 +708,8 @@
     html += statStrip(answer);
     html += outcomeBanner(answer);
     html += '<div class="answer-layout"><div class="answer-main">' + checklistBlock(answer) + "</div>" +
-      '<div class="answer-side">' + refusedPanel(answer.refused_items) + confidenceCard(answer.confidence) +
+      '<div class="answer-side">' + refusedPanel(answer.refused_items) + provenanceFlowCard(answer) +
+      confidenceCard(answer.confidence) +
       policyCard(answer.policy) + provenanceCard(answer) + "</div></div>";
     html += traceCard(run);
     return html;
@@ -640,6 +717,32 @@
 
   function bigMetric(label, value, cls) {
     return '<div class="big-metric"><span>' + esc(label) + '</span><b class="' + (cls || "") + '">' + esc(value) + "</b></div>";
+  }
+
+  function compareStageTable(baseline, evidence, comparison) {
+    var bPipe = (baseline.provenance || {}).pipeline || {};
+    var ePipe = (evidence.provenance || {}).pipeline || {};
+    var bRet = (baseline.provenance || {}).retrieval || {};
+    var eRet = (evidence.provenance || {}).retrieval || {};
+    var rows = [
+      ["Retrieval", "successful · " + esc(bRet.section_count || 0) + " passages", "successful · " + esc(eRet.section_count || 0) + " passages"],
+      ["Claim extraction", "successful · " + esc((bPipe.extraction || {}).claims || 0) + " claims", "successful · " + esc((ePipe.extraction || {}).claims || 0) + " claims"],
+      ["Provenance handoff", "metadata lost · evidence hash dropped", "metadata preserved · receipts validated"],
+      [
+        "Verification",
+        "incomplete receipt · " + esc(comparison.provenance_preserved_baseline || 0) + " kept",
+        "complete receipt · " + esc(comparison.provenance_preserved_evidence || 0) + " kept"
+      ],
+      ["Finalization", "continued · unverifiable claims shown", "verified or blocked · withheld for review"],
+      ["User result", "unauditable claim possible", "safe refusal / review"]
+    ];
+    return '<div class="bench-table-wrap stage-table"><div class="bench-table-head"><h3>Compare before and after</h3>' +
+      '<span class="block-note">same corpus · same retrieval · same verifier</span></div>' +
+      '<div class="table-scroll"><table><thead><tr><th>Stage</th><th>Before</th><th>After</th></tr></thead><tbody>' +
+      rows.map(function (row) {
+        return "<tr><td class=\"case-name\">" + esc(row[0]) + "</td><td>" + esc(row[1]) + "</td><td>" + esc(row[2]) + "</td></tr>";
+      }).join("") +
+      "</tbody></table></div></div>";
   }
 
   function compareBody(run) {
@@ -663,12 +766,12 @@
 
     return '<section class="compare-hero"><div class="compare-head"><div>' +
       modeBadge("compare", "side by side") +
-      "<h2>" + esc(answer.headline || "Baseline vs evidence-first") + "</h2>" +
+      "<h2>" + esc(String(answer.headline || "Before vs after").replace("Baseline vs evidence-first", "Before vs after")) + "</h2>" +
       "<p>" + esc(answer.summary || "") + "</p></div>" +
       '<div class="run-side"><span class="mode-badge">' + esc(taskShort(answer.task_id || run.task_id)) + "</span>" +
       '<div class="run-meta-line"><span>' + esc(run.duration_ms || 0) + " ms</span><span class=\"meta-sep\">/</span>" + traceLink + "</div></div></div>" +
       '<div class="compare-grid">' +
-      '<div class="compare-side baseline"><h3>' + icon("i-spark") + "Baseline · lossy handoff</h3>" +
+      '<div class="compare-side baseline"><h3>' + icon("i-spark") + "Before · reproduce the silent bug</h3>" +
       '<div class="big-metrics">' + bigMetric("Claims", String(bCounts.total || 0), "") +
       bigMetric("Verified", String(bCounts.VERIFIED || 0), "bad") +
       bigMetric("Unsupported shown", String(bCounts.UNSUPPORTED || 0), "bad") + "</div>" +
@@ -677,7 +780,7 @@
       '<span class="point-chip">' + pct(bCov.rate) + " coverage</span>" +
       '<span class="point-chip bad">' + esc(comparison.provenance_preserved_baseline || 0) + " provenance kept</span></div></div>" +
       '<div class="compare-vs">VS</div>' +
-      '<div class="compare-side evidence"><h3>' + icon("i-shield") + "Evidence-first</h3>" +
+      '<div class="compare-side evidence"><h3>' + icon("i-shield") + "After · enforce provenance</h3>" +
       '<div class="big-metrics">' + bigMetric("Verified", String(eCounts.VERIFIED || 0), "good") +
       bigMetric("Refused", String(comparison.refused_evidence || (evidence.refused_items || []).length), "good") +
       bigMetric("Coverage", pct(eCov.rate), "good") + "</div>" +
@@ -693,9 +796,10 @@
       '<span class="delta-chip">provenance preserved <b>' + esc(comparison.provenance_preserved_baseline || 0) + " → " + esc(comparison.provenance_preserved_evidence || 0) + "</b></span>" +
       "</div></section>" +
       '<div class="compare-panels">' +
-      '<div class="compare-col"><div class="compare-col-head"><h3>Baseline checklist</h3>' + modeBadge("baseline", "as shown to the user") + "</div>" + baselineChecklist + "</div>" +
-      '<div class="compare-col"><div class="compare-col-head"><h3>Evidence-first checklist</h3>' + modeBadge("evidence_first", "verified only") + "</div>" +
+      '<div class="compare-col"><div class="compare-col-head"><h3>Before checklist</h3>' + modeBadge("baseline", "as shown to the user") + "</div>" + baselineChecklist + "</div>" +
+      '<div class="compare-col"><div class="compare-col-head"><h3>After checklist</h3>' + modeBadge("evidence_first", "verified only") + "</div>" +
       evidenceChecklist + refusedPanel(evidence.refused_items) + "</div></div>" +
+      compareStageTable(baseline, evidence, comparison) +
       traceCard(run);
   }
 
@@ -845,7 +949,7 @@
 
   function benchmarkModeCard(mode, metrics) {
     var cls = mode === "baseline" ? "baseline" : "evidence";
-    var label = mode === "baseline" ? "Baseline · lossy handoff" : "Evidence-first · lossless handoff";
+    var label = mode === "baseline" ? "Before · reproduce the silent bug" : "After · enforce provenance";
     var handoff = mode === "baseline" ? (metrics.provenance_lost || 0) + " lost" : (metrics.provenance_preserved || 0) + " kept";
     return '<article class="mode-card ' + cls + '"><div class="mode-card-head"><h3>' + label + '</h3>' +
       '<span class="score">' + esc(metrics.passed) + "/" + esc(metrics.cases) + " passed</span></div>" +
@@ -864,13 +968,39 @@
       '<span class="point-chip">' + esc(metrics.needs_review_total) + " review</span></div>" +
       '<div class="compare-points"><span class="point-chip">' + esc(metrics.retrieved_sections || 0) + " passages retrieved</span>" +
       '<span class="point-chip">' + esc(metrics.extracted_claims || 0) + " claims extracted</span>" +
-      '<span class="point-chip ' + (mode === "baseline" ? "bad" : "good") + '">provenance ' + esc(handoff) + "</span></div></article>";
+      '<span class="point-chip ' + (mode === "baseline" ? "bad" : "good") + '">provenance ' + esc(handoff) + "</span></div>" +
+      '<div class="compare-points"><span class="point-chip">median latency ' + esc(metrics.median_latency_ms || 0) + " ms</span>" +
+      '<span class="point-chip">' + esc(metrics.total_tokens || 0) + " tokens</span>" +
+      '<span class="point-chip">est. $' + esc(Number(metrics.estimated_cost_usd || 0).toFixed(6)) + "</span>" +
+      '<span class="point-chip ' + (mode === "baseline" ? "bad" : "good") + '">completeness ' + pct(metrics.provenance_completeness) + "</span></div></article>";
   }
 
   function passBadge(passed) {
     return passed
       ? '<span class="pass">' + icon("i-check") + "pass</span>"
       : '<span class="fail">' + icon("i-x") + "fail</span>";
+  }
+
+  function adversarialTable(answer) {
+    var cases = answer.adversarial_cases || [];
+    if (!cases.length) { return ""; }
+    var correct = cases.filter(function (c) { return c.passed_after; }).length;
+    var rows = cases.map(function (c) {
+      var before = c.before || {};
+      var after = c.after || {};
+      return '<tr><td class="case-name">' + esc(String(c.case_id || "").replace(/_/g, " ")) +
+        "<small>" + esc(c.scenario || "") + "</small></td>" +
+        '<td><span class="kind-pill">' + esc(c.expected_after_status || "") + "</span></td>" +
+        "<td>" + esc(before.status || "") +
+        (before.presented_unverifiable ? '<div class="notes-cell">presented unverifiable</div>' : "") + "</td>" +
+        "<td>" + esc(after.status || "") +
+        (after.blocked ? '<div class="notes-cell">blocked</div>' : "") + "</td></tr>";
+    }).join("");
+    return '<div class="bench-table-wrap"><div class="bench-table-head"><h3>Adversarial receipt cases</h3>' +
+      '<span class="block-note">' + correct + "/" + cases.length +
+      ' correct after · evaluator ignores model verdicts</span></div>' +
+      '<div class="table-scroll"><table><thead><tr><th>Attack</th><th>Expected after</th><th>Before</th><th>After</th></tr></thead><tbody>' +
+      rows + "</tbody></table></div></div>";
   }
 
   function benchmarkBody(run) {
@@ -905,7 +1035,11 @@
       '<span class="delta-chip">refusal accuracy <b>' + signedPct(comparison.refusal_accuracy_delta) + "</b></span>" +
       '<span class="delta-chip">overconfidence <b>−' + (Number(comparison.overconfidence_gap_delta) || 0).toFixed(2) + "</b></span>" +
       '<span class="delta-chip">provenance preserved <b>+' + esc(comparison.provenance_preserved_delta || 0) + "</b></span>" +
+      '<span class="delta-chip">provenance losses <b>' + esc(comparison.provenance_losses_before || 0) + " → " + esc(comparison.provenance_losses_after || 0) + "</b></span>" +
+      '<span class="delta-chip">incomplete accepted <b>' + esc(comparison.incomplete_receipts_accepted_before || 0) + " → " + esc(comparison.incomplete_receipts_accepted_after || 0) + "</b></span>" +
+      '<span class="delta-chip">median latency <b>' + esc(comparison.median_latency_before_ms || 0) + " → " + esc(comparison.median_latency_after_ms || 0) + " ms</b></span>" +
       "</div>" +
+      adversarialTable(answer) +
       '<div class="bench-table-wrap"><div class="bench-table-head"><h3>Case-by-case audit</h3>' +
       '<span class="block-note">' + esc(cases.length) + " cases · passes need 90% required coverage and no unsupported items</span></div>" +
       '<div class="table-scroll"><table><thead><tr><th>Case</th><th>Kind</th><th>Baseline</th><th>Evidence-first</th><th>Notes</th></tr></thead><tbody>' +
@@ -928,7 +1062,7 @@
       var run = await api("/api/benchmark", { method: "POST" });
       renderBenchmark(run);
       activateTab("benchmark");
-      toast("Benchmark complete: " + run.answer.modes.evidence_first.passed + "/" + run.answer.modes.evidence_first.cases + " evidence-first cases passed.");
+      toast("Benchmark complete: " + run.answer.modes.evidence_first.passed + "/" + run.answer.modes.evidence_first.cases + " after cases passed.");
       refreshHistory();
       scrollTo($("#lab"));
     } catch (error) {
@@ -1075,7 +1209,7 @@
     var mode = currentMode();
     var button = $("#runBtn");
     setBusy(button, true, mode === "compare" ? "Comparing both agents…" : "Running agent…");
-    setStatus(mode === "compare" ? "Running baseline and evidence-first inside one trace…" : "Running " + modeLabel(mode) + " agent…");
+    setStatus(mode === "compare" ? "Running before and after inside one trace…" : "Running " + modeLabel(mode) + " agent…");
     try {
       var run = mode === "compare"
         ? await api("/api/compare", { method: "POST", body: { query: text, task_id: state.taskId } })
