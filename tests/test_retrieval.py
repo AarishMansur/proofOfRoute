@@ -93,3 +93,34 @@ def test_empty_request_is_refused(conn):
     assert "empty" in result.reason.lower()
 
 
+def test_business_food_licence_question_is_in_scope(conn):
+    result = retrieve(
+        conn, "business_registration", "Do I need a licence to sell food from my shop?"
+    )
+
+    assert result.in_scope is True
+    section_ids = {item.section.id for item in result.sections}
+    assert "REG-R4-SECTOR" in section_ids
+
+
+def test_scholarship_deadline_question_finds_current_rules(conn):
+    result = retrieve(
+        conn,
+        "scholarship_application",
+        "When is the student scholarship deadline and how much is the award?",
+    )
+
+    assert result.in_scope is True
+    section_ids = {item.section.id for item in result.sections}
+    assert section_ids & {"EDU-R2-DEADLINE", "EDU-R2-AMOUNT"}
+    assert any(item.document.id == "DOC-EDU-204-R2" for item in result.sections)
+
+
+def test_retrieval_result_serializes_without_document_bodies(conn):
+    result = retrieve(conn, "identity_correction", "How do I correct my name?")
+    payload = result.to_dict()
+
+    assert payload["section_count"] == len(result.sections)
+    assert "document" not in payload
+    for section in payload["sections"]:
+        assert "body" not in section
