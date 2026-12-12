@@ -448,7 +448,7 @@
       '<div class="check-row">' + chips + "</div></div>" +
       receiptPanel(item) +
       '<div class="conf-pair">' + meter("Asserted", item.asserted_confidence, "asserted") + meter("Evidence", item.evidence_confidence, "evidence") + "</div>" +
-      '<p class="claim-details-meta" style="margin-top:7px;color:var(--faint);font-size:9.6px;font-family:var(--mono)">' + esc(gapText) + "</p>" +
+      '<p class="claim-details-meta" style="margin-top:7px;color:var(--faint);font-size:12.5px;font-family:var(--mono)">' + esc(gapText) + "</p>" +
       newer +
       '<details class="claim-details"><summary>' + checks.length + " evidence checks · why " + esc(status.replace(/_/g, " ").toLowerCase()) + "</summary>" +
       '<div class="detail-inner"><p>' + esc(item.status_reason || "") + '</p><ul class="check-lines">' + checkLines + "</ul></div></details>" +
@@ -481,7 +481,7 @@
       meter("Asserted", confidence.asserted_mean, "asserted") +
       meter("Evidence", confidence.evidence_mean, "evidence") +
       "</div>" +
-      '<p style="color:var(--muted);font-size:11px;margin-top:10px">Overconfidence gap: <b style="color:var(--ink-soft);font-family:var(--mono)">' +
+      '<p style="color:var(--muted);font-size:14.5px;margin-top:10px">Overconfidence gap: <b style="color:var(--ink-soft);font-family:var(--mono)">' +
       (Number(confidence.overconfidence_gap) || 0).toFixed(2) + "</b>. " +
       (Number(confidence.overconfidence_gap) > 0.2
         ? "The agent was more confident than the sources justify."
@@ -687,7 +687,7 @@
     var items = answer.checklist || [];
     if (!items.length) {
       return '<section class="block"><div class="block-head"><div class="block-title">' + icon("i-shield") +
-        "Checklist</div><span class=\"block-note\">0 items</span></div><div class=\"block-body\"><p style=\"color:var(--muted);font-size:12px\">No requirement survived verification, so no checklist is shown. Refusing is the correct outcome.</p></div></section>";
+        "Checklist</div><span class=\"block-note\">0 items</span></div><div class=\"block-body\"><p style=\"color:var(--muted);font-size:15.5px\">No requirement survived verification, so no checklist is shown. Refusing is the correct outcome.</p></div></section>";
     }
     var verified = items.filter(function (item) { return item.status === "VERIFIED"; }).length;
     var title = answer.mode === "baseline" ? "Baseline checklist, audited" : "Checklist";
@@ -761,7 +761,7 @@
     var baselineChecklist = (baseline.checklist || []).map(checkCard).join("");
     var evidenceChecklist = (evidence.checklist || []).map(checkCard).join("");
     if (!evidenceChecklist) {
-      evidenceChecklist = '<p style="color:var(--muted);font-size:11.5px">No evidence-first checklist items survived verification.</p>';
+      evidenceChecklist = '<p style="color:var(--muted);font-size:15px">No evidence-first checklist items survived verification.</p>';
     }
 
     return '<section class="compare-hero"><div class="compare-head"><div>' +
@@ -1114,7 +1114,7 @@
     closeAll();
     $("#modalKicker").textContent = "Synthetic source";
     $("#modalTitle").textContent = docId;
-    $("#modalBody").innerHTML = '<p style="color:var(--muted);font-size:12px">Loading document…</p>';
+    $("#modalBody").innerHTML = '<p style="color:var(--muted);font-size:15.5px">Loading document…</p>';
     $("#overlay").hidden = false;
     $("#modal").hidden = false;
     try {
@@ -1145,9 +1145,9 @@
               (section.requirement_key ? "<code>" + esc(section.requirement_key) + "</code>" : "") + "</div>";
           }).join("") + "</div>"
           : "") +
-        '<p style="color:var(--faint);font-size:10px;margin-top:14px">' + esc(data.disclaimer || "Synthetic demonstration document. Not official advice.") + "</p>";
+        '<p style="color:var(--faint);font-size:13px;margin-top:14px">' + esc(data.disclaimer || "Synthetic demonstration document. Not official advice.") + "</p>";
     } catch (error) {
-      $("#modalBody").innerHTML = '<p style="color:var(--red);font-size:12px">' + esc(error.message) + "</p>";
+      $("#modalBody").innerHTML = '<p style="color:var(--red);font-size:15.5px">' + esc(error.message) + "</p>";
     }
   }
 
@@ -1163,7 +1163,7 @@
     holder.innerHTML = runs.map(function (run) {
       return '<button type="button" class="history-item" data-run="' + esc(run.id) + '">' +
         '<span class="history-top"><span class="mode-pill ' + esc(run.mode) + '">' + esc(modeLabel(run.mode)) + "</span>" +
-        '<span style="margin-left:auto;color:var(--faint);font-size:9px;font-family:var(--mono)">' + esc(taskShort(run.task_id)) + "</span></span>" +
+        '<span style="margin-left:auto;color:var(--faint);font-size:11.5px;font-family:var(--mono)">' + esc(taskShort(run.task_id)) + "</span></span>" +
         '<span class="history-title">' + esc(run.summary || run.query || "Run") + "</span>" +
         '<span class="history-meta"><span>' + esc(relTime(run.created_at)) + "</span><span>" + esc(run.duration_ms || 0) + " ms</span></span></button>";
     }).join("");
