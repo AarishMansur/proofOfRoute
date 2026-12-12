@@ -48,7 +48,7 @@ DOB_RE = re.compile(
 class RunRequest(BaseModel):
     query: str = Field(min_length=3, max_length=500)
     task_id: str = Field(min_length=2, max_length=80)
-    mode: Literal["evidence_first", "baseline"] = "evidence_first"
+    mode: Literal["evidence_first", "baseline", "after", "before"] = "evidence_first"
 
 
 class CompareRequest(BaseModel):
@@ -230,6 +230,10 @@ def api_config() -> dict[str, Any]:
             "available": telemetry.SENTRY_STATUS.get("available", False),
             "environment": telemetry.SENTRY_STATUS.get("environment"),
             "release": telemetry.SENTRY_STATUS.get("release"),
+            "releases": [
+                telemetry.release_for_mode("before"),
+                telemetry.release_for_mode("after"),
+            ],
             "sample_rate": telemetry.SENTRY_STATUS.get("sample_rate"),
             "reason": telemetry.SENTRY_STATUS.get("reason"),
         },
