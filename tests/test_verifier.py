@@ -143,3 +143,45 @@ def test_short_quote_needs_review(conn):
     assert specific.passed is False
 
 
+def test_missing_document_is_unsupported(conn):
+    claim = Claim(
+        id="C9",
+        requirement="Provide a signed lease agreement.",
+        reason="A model remembered this.",
+        asserted_confidence=0.88,
+        doc_id="DOC-DOES-NOT-EXIST",
+        section_id="NOPE-1",
+        quote="A signed lease agreement must accompany every application.",
+        source_title="Premises Checklist",
+    )
+
+    verdict = audit_claim(conn, claim, as_of=AS_OF)
+
+    assert verdict.status == "UNSUPPORTED"
+    assert verdict.source["resolved"] is False
+    assert verdict.checks[0].name == "source_resolves"
+    assert verdict.checks[0].passed is False
+
+
+def test_no_citation_is_unsupported(conn):
+    claim = Claim(
+        id="C10",
+        requirement="Bring a printed copy of your confirmation.",
+        reason="Most offices ask for it.",
+        asserted_confidence=0.86,
+        source_title=None,
+    )
+
+    verdict = audit_claim(conn, claim, as_of=AS_OF)
+
+    assert verdict.status == "UNSUPPORTED"
+    assert "does not cite any source" in verdict.checks[0].detail
+
+
+def test_freshness_cutoff_is_eighteen_months():
+    assert (AS_OF - freshness_cutoff(AS_OF)).days >= 547
+    assert (AS_OF - freshness_cutoff(AS_OF)).days <= 549
+
+
+def test_number_extraction_ignores_thousands_separators():
+    assert extract_numbers("Pay 1,250 credits by 2026.") == {"1250", "2026"}
