@@ -101,3 +101,150 @@ curl -X POST http://127.0.0.1:8000/api/benchmark
 The latest saved run is available at `GET /api/benchmark/latest`, including the complete span list.
 
 ---
+
+## Quick start
+
+Requires **Python 3.11+** (tested on 3.14.5). No API key is needed: the default provider is deterministic and offline.
+
+```bash
+python -m venv .venv
+```
+
+Windows:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+python seed_data.py
+uvicorn app.main:app --reload
+```
+
+macOS / Linux:
+
+```bash
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+python seed_data.py
+uvicorn app.main:app --reload
+```
+
+Open <http://127.0.0.1:8000>.
+
+The first run creates `data/proofroute.db`, loads 12 synthetic documents, 61 sections, and 10 benchmark cases.
+
+Useful commands:
+
+```bash
+python seed_data.py            # idempotent; skips existing data
+python seed_data.py --reset    # wipe corpus, runs, and trace mirror
+pytest -q                      # 56 tests
+python -m compileall app       # byte-compile check
+```
+
+---
+
+## Configuration
+
+All settings have safe defaults. Copy `.env.example` to `.env` only when you want to override something.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SENTRY_DSN` | empty | Enables Sentry tracing and issues. Without it the local trace mirror is used. |
+| `SENTRY_ENVIRONMENT` | `development` | Sentry environment tag. |
+| `SENTRY_RELEASE` | `proofroute@1.0.0` | Sentry release tag. |
+| `SENTRY_TRACES_SAMPLE_RATE` | `1.0` | Trace sampling rate. |
+| `SENTRY_TRACE_URL_TEMPLATE` | sentry.io trace URL | Used for "Open in Sentry" links. |
+| `SENTRY_SEND_DEFAULT_PII` | `false` | Must stay off for this demo. |
+| `LLM_PROVIDER` | `auto` | `auto`, `synthetic`, or `openai`. |
+| `OPENAI_API_KEY` | empty | When set with `auto`, the OpenAI-compatible provider is used. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible `/chat/completions` endpoint. |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Model name sent to the endpoint. |
+| `LLM_TIMEOUT_SECONDS` | `45` | Provider request timeout. |
+| `PROOFROUTE_DB` | `./data/proofroute.db` | SQLite path for corpus and trace mirror. |
+| `PROOFROUTE_FRESHNESS_MONTHS` | `18` | Evidence freshness window. |
+| `PROOFROUTE_MIN_SCOPE_CONFIDENCE` | `0.28` | Retrieval confidence needed to answer. |
+| `PROOFROUTE_MAX_CHECKLIST_ITEMS` | `12` | Maximum claims audited per run. |
+| `PROOFROUTE_TRACE_CONTENT` | `true` | Include prompts/responses as `gen_ai` attributes. |
+
+The OpenAI-compatible client is intentionally small: one `POST /chat/completions` call, JSON output validation, one retry, then a fallback to the deterministic provider. If the model call fails, the run is still completed and the fallback is labelled in the trace.
+
+---
+
+## Sentry Agent Tracing
+
+Sentry is the system of record for what the agent did. The app uses the Sentry Python SDK directly (`sentry_sdk.start_span`) rather than auto-instrumentation, so the spans describe the agent's real decisions.
+
+Set `SENTRY_DSN` in `.env`, restart the app, and run a checklist. The UI pill changes from **Local mirror only** to **Sentry connected**.
+
+### Span tree
+
+```
+gen_ai.invoke_agent              invoke_agent ProofRoute Evidence Agent   (root)
+├─ gen_ai.execute_tool           execute_tool search_synthetic_corpus
+├─ gen_ai.execute_tool           execute_tool check_request_scope
+├─ gen_ai.chat                   chat proofroute-synthetic-v1
+├─ gen_ai.execute_tool           execute_tool audit_claims
+│  ├─ gen_ai.execute_tool        execute_tool verify_claim_evidence  C1
+│  ├─ gen_ai.execute_tool        execute_tool verify_claim_evidence  C2
+│  └─ … one span per audited claim
+└─ (root attributes)             counts, grounding, coverage, confidence
+```
+
+A refusal trace stops early: the scope-guard span records why, the root span gets `proofroute.answer.refused=true`, and no model call or claim spans are created.
+
+### Attributes that make the trace useful
+
+| Attribute | Meaning |
+| --- | --- |
+| `gen_ai.operation.name` | `invoke_agent`, `execute_tool`, or `chat`. |
+| `gen_ai.agent.name` | Evidence Agent, Baseline Agent, Comparison, or Benchmark. |
+| `gen_ai.request.model` / `gen_ai.provider.name` | Model and provider actually used. |
+| `gen_ai.tool.name` | Retrieval, scope guard, or verifier. |
+| `gen_ai.usage.input_tokens` / `output_tokens` | Token usage per chat span and run total. |
+| `gen_ai.input.messages` / `gen_ai.output.messages` | Optional content capture (`PROOFROUTE_TRACE_CONTENT`). |
+| `proofroute.mode` | `evidence_first`, `baseline`, `compare`, or `benchmark`. |
+| `proofroute.claim.id` | Claim identifier, e.g. `C4`. |
+| `proofroute.claim.status` | `VERIFIED`, `UNSUPPORTED`, `STALE`, or `NEEDS_REVIEW`. |
+| `proofroute.checks.failed` | Names of the evidence checks that failed. |
+| `proofroute.claim.confidence_gap` | Asserted confidence minus evidence confidence. |
+| `proofroute.retrieval.confidence` | Retrieval confidence before answering. |
+| `proofroute.grounding.rate` | Verified claims divided by audited claims. |
+| `proofroute.coverage.rate` | Required keys covered by verified items. |
+| `proofroute.benchmark.case_id` | Case span grouping in the benchmark trace. |
+
+Useful Sentry searches:
+
+```text
+proofroute.claim.status:UNSUPPORTED
+proofroute.mode:baseline
+proofroute.scope.in_scope:false
+proofroute.benchmark.case_id:case-passport-embassy
+```
+
+### Issues and metrics
+
+Verification failures are not only span attributes:
+
+- **Baseline unsupported claim** → error issue, fingerprint grouped per task.
+- **Evidence-first guardrail block** → warning issue, same grouping but a different fingerprint.
+- **Out-of-scope refusal** → warning with the retrieval reason and uncovered terms.
+- **Benchmark regression** → error if evidence-first drops below 90% pass rate, misses a refusal, or presents an unsupported claim.
+
+Sentry metrics emitted by the pipeline:
+
+- `proofroute.claims` (count by status, mode, task)
+- `proofroute.grounding_rate` and `proofroute.overconfidence_gap` (distributions)
+- `proofroute.refusals` (count by reason)
+- `proofroute.run_duration` (distribution)
+- `proofroute.benchmark.pass_rate`, `proofroute.benchmark.coverage`,
+  `proofroute.benchmark.presented_unsupported`
+
+### The local trace mirror
+
+When `SENTRY_DSN` is empty, ProofRoute still records every span to SQLite and renders the same waterfall in the UI. The interface labels this **local mirror** and says Sentry is the system of record. This keeps the demo inspectable offline; it is not a replacement for Sentry.
+
+Each run stores its own trace id and span tree. Open a span in the UI to see timing, status, attributes, and raw JSON.
+
+---
