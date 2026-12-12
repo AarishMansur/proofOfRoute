@@ -248,3 +248,148 @@ When `SENTRY_DSN` is empty, ProofRoute still records every span to SQLite and re
 Each run stores its own trace id and span tree. Open a span in the UI to see timing, status, attributes, and raw JSON.
 
 ---
+
+## Architecture
+
+```
+Browser (HTML/CSS/JS)
+        │
+        ▼
+FastAPI app/main.py ── PII guard ── SQLite corpus
+        │
+        ▼
+agent.run_agent
+        ├─ evidence_first
+        │    retrieval tool → scope guard → model extraction
+        │    → one verifier span per claim → checklist + refusals
+        └─ baseline
+             model memory → same verifier → checklist
+        │
+        ▼
+telemetry.py ── Sentry spans, issues, metrics
+        └──────── local SQLite mirror ── UI waterfall
+```
+
+### Key files
+
+| Path | Responsibility |
+| --- | --- |
+| `app/main.py` | FastAPI routes, PII guard, security headers, static app. |
+| `app/agent.py` | Both agent paths, refusal handling, coverage, confidence, summary. |
+| `app/retrieval.py` | Deterministic BM25-like retrieval and scope guard. |
+| `app/verifier.py` | The six evidence checks and the four-status taxonomy. |
+| `app/synthetic.py` | Deterministic stand-in that simulates baseline and extractor behaviour. |
+| `app/llm.py` | OpenAI-compatible client with synthetic fallback. |
+| `app/telemetry.py` | Sentry spans, metrics, grouped issues, local mirror. |
+| `app/benchmark.py` | Ten-case benchmark inside one trace. |
+| `app/seed.py` | Fictional Atlasia corpus and benchmark cases. |
+| `app/db.py` | SQLite schema, run persistence, trace hydration. |
+| `app/static/` | Single-page interface, waterfall, document viewer. |
+| `tests/` | 56 tests over retrieval, verification, PII, agents, benchmark, API. |
+
+---
+
+## Synthetic corpus
+
+- 12 documents, 61 sections, 8 current documents.
+- Four tasks, three documents per task.
+- Every document starts with `[SYNTHETIC DEMONSTRATION DOCUMENT - NOT OFFICIAL ADVICE]`.
+- Every URL uses `https://demo.invalid/...`.
+- The corpus deliberately includes:
+  - current primary rules that support `VERIFIED` items;
+  - superseded revisions that produce `STALE` items;
+  - forums, blogs, and guidance notes that produce `NEEDS_REVIEW` items;
+  - plausible requirements with no source, which the agent refuses.
+
+A sample passport run audits 11 candidates and produces 8 verified, 1 stale, 1 needs-review, and 1 refused claim, covering all 8 required keys.
+
+---
+
+## API
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/healthz` | Corpus and seed status. |
+| `GET` | `/api/config` | Provider, Sentry status, policy, corpus stats. |
+| `GET` | `/api/tasks` | Task cards with document and requirement counts. |
+| `GET` | `/api/documents` | Document list; optional `?task_id=`. |
+| `GET` | `/api/documents/{doc_id}` | Full document and sections. |
+| `GET` | `/api/scope-check` | Explain whether the corpus covers a request, without a model call. |
+| `POST` | `/api/runs` | Run one agent mode. |
+| `POST` | `/api/compare` | Run baseline and evidence-first inside one trace. |
+| `GET` | `/api/runs` | Recent runs. |
+| `GET` | `/api/runs/{run_id}` | One run with answer and spans. |
+| `GET` | `/api/traces/{trace_id}` | Every run and span for a trace. |
+| `POST` | `/api/benchmark` | Run the ten-case benchmark. |
+| `GET` | `/api/benchmark/latest` | Latest benchmark run. |
+| `GET` | `/api/diagnostics` | Runtime self-check. |
+
+Example:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/runs \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "Create a checklist for renewing my passport.",
+    "task_id": "passport_renewal",
+    "mode": "evidence_first"
+  }'
+```
+
+The response contains the checklist, refused items, counts, coverage, confidence, provenance, `trace_id`, and the full span list.
+
+---
+
+## Privacy and safety
+
+- **PII is blocked before the model sees it.** The API rejects emails, phone numbers, social security numbers, identity-document numbers, and dates of birth with a `422` and a generic explanation.
+- **No personal data collection.** The UI never asks for names, addresses, or document numbers.
+- **No real documents or secrets.** The corpus is fictional, and every URL is on `.invalid`.
+- **No PII in traces by default.** `SENTRY_SEND_DEFAULT_PII=false`; prompts and responses can be disabled entirely with `PROOFROUTE_TRACE_CONTENT=false`.
+- **Visible disclaimer.** The synthetic-document notice is in the page, the API config, every answer's policy block, and this README.
+- **Refusals are visible.** The agent never silently drops a failed claim; unsupported items are listed with their failed checks.
+
+The PII guard is a demo-grade regex layer, not a complete DLP product. A production system would add a classifier, document ingestion controls, retention limits, and human review.
+
+---
+
+## Tests
+
+```bash
+pytest -q
+```
+
+The suite uses a throwaway SQLite database and the deterministic provider, so it does not touch `data/proofroute.db` or require network access. It covers:
+
+- all four verifier statuses plus section mismatch, missing document, short quote, added numbers, and optional guidance;
+- retrieval scope guard, refusal paths, and required-key coverage for every task;
+- PII detection and false-positive handling (including ISO dates);
+- evidence-first and baseline counts, trace span taxonomy, unique trace ids, and whole-run refusal;
+- the benchmark quality bar and 212-span trace;
+- API smoke tests, security headers, run history, trace lookup, and benchmark persistence.
+
+---
+
+## Limitations
+
+- Retrieval is transparent lexical scoring, not embeddings; it is tuned for this small corpus.
+- The synthetic provider is a deterministic simulation of two model behaviours, not a real LLM. Set `LLM_PROVIDER=openai` to use a real endpoint; the verifier does not change.
+- SQLite and the local trace mirror are for demonstration. Use Sentry as the observability backend and a real database for production.
+- The 18-month freshness window and `0.28` scope threshold are policy choices, not universal truths.
+- This is not legal, immigration, tax, or government advice.
+
+---
+
+## Screenshots
+
+Benchmark view:
+
+![Benchmark comparison](docs/benchmark.jpg)
+
+Evidence-first checklist with a visible refusal:
+
+![Evidence-first checklist](docs/checklist.jpg)
+
+---
+
+*ProofRoute is a technical demonstration. All documents, agencies, fees, and URLs are fictional.*
