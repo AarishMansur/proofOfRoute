@@ -17,14 +17,30 @@ def test_benchmark_separates_the_two_agents(benchmark_run):
     assert evidence["coverage_mean"] >= 0.9
     assert evidence["grounding_rate"] > baseline["grounding_rate"]
 
-    assert baseline["passed"] == 0
-    assert baseline["pass_rate"] == 0.0
-    assert baseline["presented_unsupported"] == 23
-    assert baseline["coverage_mean"] < 0.5
+    assert baseline["passed"] == 5
+    assert baseline["pass_rate"] == 0.5
+    assert baseline["refusal_accuracy"] == 1.0
+    assert baseline["presented_unsupported"] == 51
+    assert baseline["coverage_mean"] == 0.0
+    assert baseline["grounding_rate"] == 0.0
 
-    assert answer["comparison"]["presented_unsupported_reduction"] == 23
-    assert answer["comparison"]["pass_rate_delta"] == 1.0
-    assert answer["comparison"]["coverage_delta"] >= 0.7
+    assert answer["comparison"]["presented_unsupported_reduction"] == 51
+    assert answer["comparison"]["pass_rate_delta"] == 0.5
+    assert answer["comparison"]["coverage_delta"] == 1.0
+    assert answer["comparison"]["provenance_preserved_delta"] == 46
+
+
+def test_both_agents_retrieve_and_extract_the_same_candidates(benchmark_run):
+    modes = benchmark_run["answer"]["modes"]
+
+    assert modes["baseline"]["retrieved_sections"] == 148
+    assert modes["evidence_first"]["retrieved_sections"] == 148
+    assert modes["baseline"]["extracted_claims"] == 51
+    assert modes["evidence_first"]["extracted_claims"] == 51
+    assert modes["baseline"]["provenance_preserved"] == 0
+    assert modes["baseline"]["provenance_lost"] == 46
+    assert modes["evidence_first"]["provenance_preserved"] == 46
+    assert modes["evidence_first"]["provenance_lost"] == 0
 
 
 def test_every_benchmark_case_is_graded(benchmark_run):
@@ -34,7 +50,16 @@ def test_every_benchmark_case_is_graded(benchmark_run):
 
     for row in rows:
         assert row["modes"]["evidence_first"]["passed"] is True, row["case_id"]
-        assert row["modes"]["baseline"]["passed"] is False, row["case_id"]
+        baseline = row["modes"]["baseline"]
+        if row["kind"] == "refusal":
+            assert baseline["passed"] is True, row["case_id"]
+        else:
+            assert baseline["passed"] is False, row["case_id"]
+            assert baseline["presented_unsupported"] > 0, row["case_id"]
+            assert baseline["provenance_preserved"] == 0, row["case_id"]
+            assert row["modes"]["evidence_first"]["provenance_preserved"] > 0, row[
+                "case_id"
+            ]
 
 
 def test_benchmark_trace_has_case_spans_and_sentry_metadata(benchmark_run):
