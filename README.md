@@ -187,6 +187,7 @@ All settings have safe defaults. Copy `.env.example` to `.env` only when you wan
 | `SENTRY_TRACES_SAMPLE_RATE` | `1.0` | Trace sampling rate. |
 | `SENTRY_TRACE_URL_TEMPLATE` | sentry.io trace URL | Used for "Open in Sentry" links. |
 | `SENTRY_SEND_DEFAULT_PII` | `false` | Must stay off for this demo. |
+| `PROOFROUTE_USER_ID` | `proofroute-demo-user` | Opaque user id shown in Sentry Conversations (per-request `user_id` overrides it). |
 | `LLM_PROVIDER` | `auto` | `auto`, `synthetic`, or `openai`. |
 | `OPENAI_API_KEY` | empty | When set with `auto`, the OpenAI-compatible provider is used. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible `/chat/completions` endpoint. |
@@ -204,9 +205,15 @@ The OpenAI-compatible client is intentionally small: one `POST /chat/completions
 
 ## Sentry Agent Tracing
 
-Sentry is the system of record for what the agent did. The app uses the Sentry Python SDK directly (`sentry_sdk.start_span`) rather than auto-instrumentation, so the spans describe the agent's real decisions.
+Sentry is the system of record for what the agent did. The app uses the Sentry Python SDK directly (`sentry_sdk.start_span`) rather than auto-instrumentation, so the spans describe the agent's real decisions. The model client talks to any OpenAI-compatible endpoint over `httpx`, so the SDK's OpenAI auto-integration does not apply; the manual `gen_ai.*` spans are the single AI-span producer.
 
-Set `SENTRY_DSN` in `.env`, restart the app, and run a checklist. The UI pill changes from **Local mirror only** to **Sentry connected**.
+Sentry is initialised with `data_collection={"gen_ai": {"inputs": ..., "outputs": ...}}` (driven by `PROOFROUTE_TRACE_CONTENT`). Every run also gets a `gen_ai.conversation.id` and a `set_user` identity, so runs appear in **Explore → Agents → Conversations** and can be filtered by user. `POST /api/runs` and `/api/compare` accept optional `conversation_id` and `user_id` fields to reuse a chat session or attribute a request.
+
+Set `SENTRY_DSN` in `.env`, restart the app, and run a checklist. The UI pill changes from **Local mirror only** to **Sentry connected**. To send one trace from the command line and print its Sentry URL:
+
+```bash
+python scripts/verify_sentry_agent.py --mode evidence_first
+```
 
 ### Span tree
 
@@ -382,7 +389,7 @@ curl -X POST http://127.0.0.1:8000/api/runs \
   }'
 ```
 
-The response contains the checklist, refused items, counts, coverage, confidence, provenance, `trace_id`, and the full span list.
+The response contains the checklist, refused items, counts, coverage, confidence, provenance, `trace_id`, and the full span list. `/api/runs` and `/api/compare` also accept optional `conversation_id` (opaque, `[A-Za-z0-9_-]+`) and `user_id` fields for Sentry Conversations grouping and user attribution.
 
 ---
 
