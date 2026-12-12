@@ -12,9 +12,11 @@ A claim can only be VERIFIED when all of the following hold:
 4. the passage is specific enough and supports the claim without adding
    numbers or months the passage does not contain,
 5. the source is current (not superseded, inside the freshness window),
-6. the source is a primary source.
+6. the source is a primary source,
+7. the claim's provenance receipt is complete and its SHA-256 evidence hash
+   matches the quoted passage, the cited source, and the cited revision.
 
-Failing 1-3 is UNSUPPORTED. Failing 5 is STALE. Failing 4 or 6 is
+Failing 1-3 or 7 is UNSUPPORTED. Failing 5 is STALE. Failing 4 or 6 is
 NEEDS_REVIEW.
 """
 
@@ -27,7 +29,7 @@ from datetime import date, datetime, timedelta
 from . import db
 from .config import settings
 from .retrieval import tokenize
-from .types import Check, Claim, Document, Section, Verdict
+from .types import Check, Claim, Document, ProvenanceReceipt, Section, Verdict
 
 QUOTE_NORMALIZER = str.maketrans(
     {
@@ -213,6 +215,65 @@ def _source_dict(doc: Document, section: Section | None) -> dict:
     }
 
 
+def _receipt_for(claim: Claim, doc: Document | None) -> ProvenanceReceipt:
+    """Return the claim's receipt, rebuilding a complete one when absent.
+
+    Claims produced by the pipeline always carry a receipt built at
+    extraction time; claims constructed directly (tests, adversarial
+    benchmark cases) get one derived from the claim and resolved document.
+    A receipt that was damaged in the provenance handoff is never rebuilt:
+    it is validated exactly as received.
+    """
+    if claim.receipt is not None:
+        return claim.receipt
+    return ProvenanceReceipt.from_claim(claim, doc)
+
+
+def _freshness_label(doc: Document | None, as_of: date) -> str:
+    if doc is None:
+        return "unknown"
+    effective = _parse_date(doc.effective_date)
+    aged = bool(effective and effective < freshness_cutoff(as_of))
+    return "current" if doc.lifecycle == "current" and not aged else "stale"
+
+
+def _receipt_ok(
+    receipt: ProvenanceReceipt, claim: Claim, doc: Document | None
+) -> tuple[bool, str]:
+    missing = receipt.missing_fields()
+    if missing:
+        return False, "Evidence receipt is incomplete; missing " + ", ".join(missing) + "."
+    if not receipt.verify_hash():
+        return False, "The receipt's evidence hash does not match the evidence text."
+    if receipt.evidence_text != (claim.quote or ""):
+        return False, "The receipt's evidence text differs from the claim quotation (the source contents changed after extraction)."
+    if receipt.section_id and claim.section_id and receipt.section_id != claim.section_id:
+        return False, (
+            f"The receipt cites section {receipt.section_id}, not the claimed "
+            f"section {claim.section_id}."
+        )
+    if doc is not None:
+        if receipt.source_id != doc.id:
+            return False, (
+                f"The receipt cites source {receipt.source_id}, but the claim "
+                f"resolves to {doc.id} (correct quote, wrong source)."
+            )
+        if receipt.source_version and receipt.source_version != doc.revision:
+            return False, (
+                f"The receipt cites revision '{receipt.source_version}', but the "
+                f"resolved source is '{doc.revision}'."
+            )
+    return True, "Evidence receipt is complete and its SHA-256 hash matches the quotation."
+
+
+def _receipt_evidence(
+    receipt: ProvenanceReceipt, doc: Document | None, as_of: date
+) -> dict:
+    data = receipt.to_dict()
+    data["freshness"] = _freshness_label(doc, as_of)
+    return data
+
+
 def audit_claim(
     conn: sqlite3.Connection,
     claim: Claim,
@@ -227,6 +288,8 @@ def audit_claim(
         checks.append(Check(name=name, passed=passed, detail=detail))
 
     doc = db.get_document(conn, claim.doc_id) if claim.doc_id else None
+    receipt = _receipt_for(claim, doc)
+    receipt_ok, receipt_detail = _receipt_ok(receipt, claim, doc)
 
     if doc is None:
         if claim.doc_id:
@@ -245,6 +308,7 @@ def audit_claim(
         check("claim_adds_no_details", False, "No evidence passage was supplied.")
         check("source_current", False, "No source was resolved, so currency cannot be established.")
         check("source_authoritative", False, "No source was resolved.")
+        check("receipt_complete", receipt_ok, receipt_detail)
         return Verdict(
             claim=claim,
             status="UNSUPPORTED",
@@ -262,6 +326,7 @@ def audit_claim(
                 "section_text": None,
                 "char_start": None,
                 "quote_chars": len(quote),
+                "receipt": _receipt_evidence(receipt, doc, as_of),
             },
             evidence_confidence=0.02,
         )
@@ -294,6 +359,7 @@ def audit_claim(
             doc.authority == "primary",
             f"Source authority: {doc.authority}.",
         )
+        check("receipt_complete", receipt_ok, receipt_detail)
         return Verdict(
             claim=claim,
             status="UNSUPPORTED",
@@ -307,6 +373,7 @@ def audit_claim(
                 "section_text": section.text if section else None,
                 "char_start": None,
                 "quote_chars": len(quote),
+                "receipt": _receipt_evidence(receipt, doc, as_of),
             },
             evidence_confidence=0.03,
         )
@@ -400,6 +467,7 @@ def audit_claim(
         f"Source authority is '{doc.authority}'"
         + (" (a primary source)." if authoritative else "; corroborate with a primary source."),
     )
+    check("receipt_complete", receipt_ok, receipt_detail)
 
     confidence = 0.05
     if not current:
@@ -429,6 +497,15 @@ def audit_claim(
         )
         confidence = 0.97
 
+    if not receipt_ok:
+        status = "UNSUPPORTED"
+        status_reason = (
+            "Evidence receipt failed validation: "
+            + receipt_detail
+            + " The claim is blocked and must not be presented as a verified requirement."
+        )
+        confidence = 0.05
+
     newer = _newer_source(conn, claim, doc) if not current else None
     if newer:
         status_reason += (
@@ -451,6 +528,7 @@ def audit_claim(
             "char_start": char_start if char_start >= 0 else None,
             "quote_chars": len(quote),
             "normalized_match": True,
+            "receipt": _receipt_evidence(receipt, doc, as_of),
         },
         evidence_confidence=confidence,
         newer_source=newer,
