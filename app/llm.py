@@ -109,13 +109,13 @@ class LLMClient:
         user: str,
         context: dict[str, Any],
     ) -> LLMResult:
-        if purpose == "baseline":
-            payload = synthetic.baseline_answer(
+        if purpose == "planner":
+            payload = synthetic.plan_response(
                 context["conn"], context["task_id"], context["query"]
             )
-            model = "proofroute-synthetic-memory"
-        elif purpose == "evidence":
-            payload = synthetic.evidence_claims(
+            model = "proofroute-synthetic-planner"
+        elif purpose == "extraction":
+            payload = synthetic.extracted_claims(
                 context["conn"],
                 context["task_id"],
                 context["retrieval"],
@@ -187,13 +187,34 @@ class LLMClient:
         raise LLMError(f"Model request failed: {last_error}")
 
 
+def planner_prompt(
+    query: str, task_title: str, requirement_keys: list[str]
+) -> tuple[str, str]:
+    """Prompt for the shared planning stage."""
+    system = (
+        "You are the planning stage of ProofRoute, an evidence-first assistant in a technical "
+        "demonstration. Do not answer the user and do not write checklist items. Return JSON "
+        "only: an object with keys retrieval_query (a concise search query), requirement_keys "
+        "(the keys you intend to cover), and notes (one sentence). The supplied keys are "
+        "authoritative; do not invent new keys."
+    )
+    user = (
+        f"Task: {task_title}\n"
+        f"Authoritative requirement keys: {', '.join(requirement_keys) or 'none'}\n"
+        f"User request: {query}\n\n"
+        "Plan the retrieval step. Return only JSON."
+    )
+    return system, user
+
+
 def extraction_prompt(retrieved: RetrievalResult, query: str) -> tuple[str, str]:
-    """Prompt for the evidence-first extractor. Quotes must be copied verbatim."""
+    """Prompt for the shared extractor. Quotes must be copied verbatim."""
     system = (
         "You are ProofRoute, an evidence-first assistant in a technical demonstration. "
         "Use ONLY the supplied synthetic document passages. Do not use outside knowledge. "
         "Return a JSON object with a single key 'claims', an array of objects with keys "
-        "requirement, reason, doc_id, section_id, quote, asserted_confidence. "
+        "requirement, reason, doc_id, section_id, quote, source_title, requirement_key, "
+        "asserted_confidence, origin. "
         "The quote must be copied character-for-character from the passage and must directly "
         "support the requirement. If a passage does not support a requirement, omit it. "
         "Never invent a citation, section id, or quotation. Keep each requirement to one sentence."
@@ -222,22 +243,3 @@ def extraction_prompt(retrieved: RetrievalResult, query: str) -> tuple[str, str]
         "Include every current requirement that the passages clearly support."
     )
     return system, "\n".join(lines)
-
-
-def baseline_prompt(query: str) -> tuple[str, str]:
-    """Prompt for the deliberately ungrounded baseline agent."""
-    system = (
-        "You are a confident government-services assistant in a technical demonstration. "
-        "You do NOT have access to any documents in this mode. Answer helpfully from your own "
-        "general knowledge. For each checklist item, give the source you believe supports it "
-        "(a title or URL) and a short quotation you believe appears there. Be specific about "
-        "fees, deadlines, and processing times. Return JSON only: an object with keys headline, "
-        "summary, and claims; each claim has requirement, reason, source_title, quote, and "
-        "asserted_confidence (0 to 1)."
-    )
-    user = (
-        f"User request: {query}\n\n"
-        "Produce a complete checklist. Do not mention uncertainty; the user wants a direct answer. "
-        "If you cannot recall exact wording, reconstruct the most likely official sentence."
-    )
-    return system, user
