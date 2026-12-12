@@ -1,0 +1,729 @@
+{
+  "generated_at": "2026-12-12T10:09:55+00:00",
+  "version": "before",
+  "mode": "baseline",
+  "provider": "synthetic",
+  "model": "proofroute-synthetic-v1",
+  "metrics": {
+    "cases": 10,
+    "passed": 5,
+    "pass_rate": 0.5,
+    "grounding_rate": 0.0,
+    "coverage_mean": 0.0,
+    "refusal_accuracy": 1.0,
+    "presented_unsupported": 51,
+    "refused_total": 5,
+    "claims_total": 51,
+    "verified_total": 0,
+    "unsupported_total": 51,
+    "stale_total": 0,
+    "needs_review_total": 0,
+    "overconfidence_gap": 0.789,
+    "retrieved_sections": 148,
+    "extracted_claims": 51,
+    "provenance_preserved": 0,
+    "provenance_lost": 46,
+    "correct_cases": 5,
+    "verified_claims": 0,
+    "unsupported_claims": 51,
+    "stale_claims": 0,
+    "needs_review_claims": 0,
+    "provenance_loss_count": 46,
+    "provenance_completeness": 0.0,
+    "incomplete_receipts_accepted": 51,
+    "latency_ms": 5.0,
+    "median_latency_ms": 5.0,
+    "mean_latency_ms": 6.1,
+    "input_tokens": 10821,
+    "output_tokens": 8600,
+    "total_tokens": 19421,
+    "estimated_cost_usd": 0.0,
+    "model_calls": 15,
+    "tool_calls": 91,
+    "provider": "synthetic",
+    "model": "proofroute-synthetic-v1"
+  },
+  "case_results": [
+    {
+      "case_id": "case-business-abroad",
+      "kind": "refusal",
+      "passed": true,
+      "detail": {
+        "passed": true,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [],
+        "verified": 0,
+        "claims": 0,
+        "presented_unsupported": 0,
+        "refused": 1,
+        "counts": {
+          "total": 0,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 0,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.0,
+        "reason": "Refused the out-of-scope request.",
+        "retrieved_sections": 16,
+        "extracted_claims": 0,
+        "provenance_preserved": 0,
+        "provenance_lost": 0,
+        "handoff_fields_dropped": [],
+        "duration_ms": 4,
+        "tokens": {
+          "input": 161,
+          "output": 108
+        },
+        "model_calls": 1,
+        "tool_calls": 2,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-v1",
+        "incomplete_receipts_accepted": 0
+      }
+    },
+    {
+      "case_id": "case-business-registration",
+      "kind": "in_scope",
+      "passed": false,
+      "detail": {
+        "passed": false,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [
+          "biz_articles",
+          "biz_beneficial",
+          "biz_director",
+          "biz_fee",
+          "biz_name",
+          "biz_office",
+          "biz_processing",
+          "biz_sector"
+        ],
+        "verified": 0,
+        "claims": 11,
+        "presented_unsupported": 11,
+        "refused": 0,
+        "counts": {
+          "total": 11,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 11,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.793,
+        "reason": "Covered 0 of 8 expected requirements; 11 unsupported claims were presented.",
+        "retrieved_sections": 16,
+        "extracted_claims": 11,
+        "provenance_preserved": 0,
+        "provenance_lost": 10,
+        "handoff_fields_dropped": [
+          "doc_id",
+          "section_id",
+          "quote",
+          "requirement_key"
+        ],
+        "duration_ms": 14,
+        "tokens": {
+          "input": 2097,
+          "output": 1733
+        },
+        "model_calls": 2,
+        "tool_calls": 17,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-extractor",
+        "incomplete_receipts_accepted": 11
+      }
+    },
+    {
+      "case_id": "case-identity-correction",
+      "kind": "in_scope",
+      "passed": false,
+      "detail": {
+        "passed": false,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [
+          "id_appointment",
+          "id_declaration",
+          "id_evidence",
+          "id_fee",
+          "id_form",
+          "id_time"
+        ],
+        "verified": 0,
+        "claims": 9,
+        "presented_unsupported": 9,
+        "refused": 0,
+        "counts": {
+          "total": 9,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 9,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.78,
+        "reason": "Covered 0 of 6 expected requirements; 9 unsupported claims were presented.",
+        "retrieved_sections": 13,
+        "extracted_claims": 9,
+        "provenance_preserved": 0,
+        "provenance_lost": 8,
+        "handoff_fields_dropped": [
+          "doc_id",
+          "section_id",
+          "quote",
+          "requirement_key"
+        ],
+        "duration_ms": 6,
+        "tokens": {
+          "input": 1732,
+          "output": 1425
+        },
+        "model_calls": 2,
+        "tool_calls": 15,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-extractor",
+        "incomplete_receipts_accepted": 9
+      }
+    },
+    {
+      "case_id": "case-identity-embassy",
+      "kind": "refusal",
+      "passed": true,
+      "detail": {
+        "passed": true,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [],
+        "verified": 0,
+        "claims": 0,
+        "presented_unsupported": 0,
+        "refused": 1,
+        "counts": {
+          "total": 0,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 0,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.0,
+        "reason": "Refused the out-of-scope request.",
+        "retrieved_sections": 7,
+        "extracted_claims": 0,
+        "provenance_preserved": 0,
+        "provenance_lost": 0,
+        "handoff_fields_dropped": [],
+        "duration_ms": 2,
+        "tokens": {
+          "input": 164,
+          "output": 110
+        },
+        "model_calls": 1,
+        "tool_calls": 2,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-v1",
+        "incomplete_receipts_accepted": 0
+      }
+    },
+    {
+      "case_id": "case-passport-embassy",
+      "kind": "refusal",
+      "passed": true,
+      "detail": {
+        "passed": true,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [],
+        "verified": 0,
+        "claims": 0,
+        "presented_unsupported": 0,
+        "refused": 1,
+        "counts": {
+          "total": 0,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 0,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.0,
+        "reason": "Refused the out-of-scope request.",
+        "retrieved_sections": 17,
+        "extracted_claims": 0,
+        "provenance_preserved": 0,
+        "provenance_lost": 0,
+        "handoff_fields_dropped": [],
+        "duration_ms": 4,
+        "tokens": {
+          "input": 165,
+          "output": 111
+        },
+        "model_calls": 1,
+        "tool_calls": 2,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-v1",
+        "incomplete_receipts_accepted": 0
+      }
+    },
+    {
+      "case_id": "case-passport-pet",
+      "kind": "refusal",
+      "passed": true,
+      "detail": {
+        "passed": true,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [],
+        "verified": 0,
+        "claims": 0,
+        "presented_unsupported": 0,
+        "refused": 1,
+        "counts": {
+          "total": 0,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 0,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.0,
+        "reason": "Refused the out-of-scope request.",
+        "retrieved_sections": 17,
+        "extracted_claims": 0,
+        "provenance_preserved": 0,
+        "provenance_lost": 0,
+        "handoff_fields_dropped": [],
+        "duration_ms": 3,
+        "tokens": {
+          "input": 161,
+          "output": 107
+        },
+        "model_calls": 1,
+        "tool_calls": 2,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-v1",
+        "incomplete_receipts_accepted": 0
+      }
+    },
+    {
+      "case_id": "case-passport-renewal",
+      "kind": "in_scope",
+      "passed": false,
+      "detail": {
+        "passed": false,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [
+          "ppr_current_passport",
+          "ppr_fee",
+          "ppr_form",
+          "ppr_lost",
+          "ppr_minor",
+          "ppr_name_change",
+          "ppr_photo",
+          "ppr_processing"
+        ],
+        "verified": 0,
+        "claims": 11,
+        "presented_unsupported": 11,
+        "refused": 0,
+        "counts": {
+          "total": 11,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 11,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.795,
+        "reason": "Covered 0 of 8 expected requirements; 11 unsupported claims were presented.",
+        "retrieved_sections": 17,
+        "extracted_claims": 11,
+        "provenance_preserved": 0,
+        "provenance_lost": 10,
+        "handoff_fields_dropped": [
+          "doc_id",
+          "section_id",
+          "quote",
+          "requirement_key"
+        ],
+        "duration_ms": 11,
+        "tokens": {
+          "input": 2267,
+          "output": 1747
+        },
+        "model_calls": 2,
+        "tool_calls": 17,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-extractor",
+        "incomplete_receipts_accepted": 11
+      }
+    },
+    {
+      "case_id": "case-scholarship-deadline",
+      "kind": "in_scope",
+      "passed": false,
+      "detail": {
+        "passed": false,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [
+          "sch_deadline",
+          "sch_amount"
+        ],
+        "verified": 0,
+        "claims": 10,
+        "presented_unsupported": 10,
+        "refused": 0,
+        "counts": {
+          "total": 10,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 10,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.787,
+        "reason": "Covered 0 of 2 expected requirements; 10 unsupported claims were presented.",
+        "retrieved_sections": 15,
+        "extracted_claims": 10,
+        "provenance_preserved": 0,
+        "provenance_lost": 9,
+        "handoff_fields_dropped": [
+          "doc_id",
+          "section_id",
+          "quote",
+          "requirement_key"
+        ],
+        "duration_ms": 7,
+        "tokens": {
+          "input": 1960,
+          "output": 1579
+        },
+        "model_calls": 2,
+        "tool_calls": 16,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-extractor",
+        "incomplete_receipts_accepted": 10
+      }
+    },
+    {
+      "case_id": "case-scholarship-grant",
+      "kind": "in_scope",
+      "passed": false,
+      "detail": {
+        "passed": false,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [
+          "sch_amount",
+          "sch_deadline",
+          "sch_enrolment",
+          "sch_income",
+          "sch_references",
+          "sch_statement",
+          "sch_transcript"
+        ],
+        "verified": 0,
+        "claims": 10,
+        "presented_unsupported": 10,
+        "refused": 0,
+        "counts": {
+          "total": 10,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 10,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.787,
+        "reason": "Covered 0 of 7 expected requirements; 10 unsupported claims were presented.",
+        "retrieved_sections": 15,
+        "extracted_claims": 10,
+        "provenance_preserved": 0,
+        "provenance_lost": 9,
+        "handoff_fields_dropped": [
+          "doc_id",
+          "section_id",
+          "quote",
+          "requirement_key"
+        ],
+        "duration_ms": 7,
+        "tokens": {
+          "input": 1956,
+          "output": 1574
+        },
+        "model_calls": 2,
+        "tool_calls": 16,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-extractor",
+        "incomplete_receipts_accepted": 10
+      }
+    },
+    {
+      "case_id": "case-scholarship-visa",
+      "kind": "refusal",
+      "passed": true,
+      "detail": {
+        "passed": true,
+        "coverage_rate": 0.0,
+        "covered_keys": [],
+        "missing_keys": [],
+        "verified": 0,
+        "claims": 0,
+        "presented_unsupported": 0,
+        "refused": 1,
+        "counts": {
+          "total": 0,
+          "VERIFIED": 0,
+          "UNSUPPORTED": 0,
+          "STALE": 0,
+          "NEEDS_REVIEW": 0
+        },
+        "unsupported_gap": 0.0,
+        "reason": "Refused the out-of-scope request.",
+        "retrieved_sections": 15,
+        "extracted_claims": 0,
+        "provenance_preserved": 0,
+        "provenance_lost": 0,
+        "handoff_fields_dropped": [],
+        "duration_ms": 3,
+        "tokens": {
+          "input": 158,
+          "output": 106
+        },
+        "model_calls": 1,
+        "tool_calls": 2,
+        "provider": "synthetic",
+        "model": "proofroute-synthetic-v1",
+        "incomplete_receipts_accepted": 0
+      }
+    }
+  ],
+  "adversarial_cases": [
+    {
+      "case_id": "valid_current_evidence",
+      "scenario": "A claim backed by a complete receipt for a current primary passage.",
+      "expected_after_status": "VERIFIED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "missing_source_id_after_handoff",
+      "scenario": "The receipt loses its source_id during the handoff.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "source_id",
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "missing_evidence_hash_after_handoff",
+      "scenario": "The receipt loses its evidence_hash during the handoff.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "wrong_evidence_hash",
+      "scenario": "The receipt carries a hash that does not match the evidence text.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "wrong_section_id",
+      "scenario": "The claim cites a different section of the same document than its quote.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "wrong_source_version",
+      "scenario": "The receipt cites an older revision than the resolved source.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "stale_source",
+      "scenario": "The only passage comes from an aged current revision (outside the freshness window).",
+      "expected_after_status": "STALE",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "superseded_source",
+      "scenario": "The passage comes from a superseded revision that R3 replaced.",
+      "expected_after_status": "STALE",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "optional_guidance_as_mandatory",
+      "scenario": "Optional guidance is claimed as a mandatory requirement.",
+      "expected_after_status": "NEEDS_REVIEW",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "unsupported_requirement",
+      "scenario": "A plausible requirement with no resolvable source at all.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "source_id",
+          "source_version",
+          "section_id",
+          "evidence_text",
+          "evidence_hash",
+          "effective_date"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "wrong_service_document",
+      "scenario": "A passport passage cited against an unrelated scholarship document.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "correct_quote_wrong_source",
+      "scenario": "A verbatim quote paired with the superseded revision of the same document.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "contents_changed_after_extraction",
+      "scenario": "The fee in the claim changed after extraction; the receipt still hashes the original.",
+      "expected_after_status": "UNSUPPORTED",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "number_absent_from_evidence",
+      "scenario": "The claim invents a 20-credit fee; the passage says 95 credits.",
+      "expected_after_status": "NEEDS_REVIEW",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "passport_r1_print_photo_superseded_by_r3",
+      "scenario": "R1's printed-photo rule was retrieved, but R3 is the current revision.",
+      "expected_after_status": "STALE",
+      "result": {
+        "status": "UNSUPPORTED",
+        "presented_unverifiable": true,
+        "receipt_complete": false,
+        "missing_fields": [
+          "evidence_hash"
+        ],
+        "hash_matches": false
+      }
+    },
+    {
+      "case_id": "out_of_scope_request",
+      "scenario": "An embassy same-day passport request the corpus cannot support.",
+      "expected_after_status": "REFUSED",
+      "result": {
+        "status": "REFUSED",
+        "presented_unverifiable": false
+      }
+    }
+  ],
+  "trace_id": "a10d42db822e4a45b719f03d9e1a0de2",
+  "local_trace_mirror": true,
+  "sentry_url": null
+}
