@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -69,6 +70,90 @@ class RetrievedSection:
 
 
 @dataclass
+class ProvenanceReceipt:
+    """The typed evidence receipt attached to every claim.
+
+    A claim is only as trustworthy as its receipt: source, revision, section,
+    the exact evidence text, the SHA-256 hash of that text, and the date the
+    source took effect.  The verifier recomputes the hash itself; a receipt
+    whose fields are missing or whose hash does not match the evidence text
+    can never support a VERIFIED claim.
+    """
+
+    claim_id: str = ""
+    source_id: str = ""
+    source_version: str = ""
+    section_id: str = ""
+    evidence_text: str = ""
+    evidence_hash: str = ""
+    effective_date: str = ""
+    requirement_key: str | None = None
+
+    REQUIRED_FIELDS = (
+        "claim_id",
+        "source_id",
+        "source_version",
+        "section_id",
+        "evidence_text",
+        "evidence_hash",
+        "effective_date",
+    )
+
+    def missing_fields(self) -> list[str]:
+        """Return the required fields that are empty."""
+        return [
+            name
+            for name in self.REQUIRED_FIELDS
+            if not str(getattr(self, name) or "").strip()
+        ]
+
+    def validate_complete(self) -> list[str]:
+        """Return required fields that are missing."""
+        return self.missing_fields()
+
+    @property
+    def complete(self) -> bool:
+        return not self.missing_fields()
+
+    def compute_hash(self, text: str | None = None) -> str:
+        """Compute the deterministic SHA-256 hash of the evidence text."""
+        payload = self.evidence_text if text is None else text
+        return "sha256:" + hashlib.sha256((payload or "").encode("utf-8")).hexdigest()
+
+    def verify_hash(self) -> bool:
+        """Return whether evidence_hash matches evidence_text."""
+        if not self.evidence_hash or not self.evidence_text:
+            return False
+        return self.evidence_hash == self.compute_hash()
+
+    @classmethod
+    def from_claim(cls, claim: Any, document: Any = None) -> "ProvenanceReceipt":
+        evidence_text = claim.quote or ""
+        return cls(
+            claim_id=claim.id or "",
+            source_id=claim.doc_id or "",
+            source_version=(document.revision if document is not None else ""),
+            section_id=claim.section_id or "",
+            evidence_text=evidence_text,
+            evidence_hash=(
+                "sha256:" + hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
+                if evidence_text
+                else ""
+            ),
+            effective_date=(document.effective_date if document is not None else ""),
+            requirement_key=claim.requirement_key,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["complete"] = self.complete
+        data["missing_fields"] = self.missing_fields()
+        data["hash_matches"] = self.verify_hash()
+        data["recomputed_hash"] = self.compute_hash() if self.evidence_text else ""
+        return data
+
+
+@dataclass
 class Claim:
     id: str
     requirement: str
@@ -81,6 +166,7 @@ class Claim:
     requirement_key: str | None = None
     origin: str = "model"
     provenance_note: str | None = None
+    receipt: ProvenanceReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
