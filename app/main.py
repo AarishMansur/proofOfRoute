@@ -49,11 +49,20 @@ class RunRequest(BaseModel):
     query: str = Field(min_length=3, max_length=500)
     task_id: str = Field(min_length=2, max_length=80)
     mode: Literal["evidence_first", "baseline", "after", "before"] = "evidence_first"
+    # Optional stable ids for Sentry Conversations grouping and user attribution.
+    conversation_id: str | None = Field(
+        default=None, min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    user_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class CompareRequest(BaseModel):
     query: str = Field(min_length=3, max_length=500)
     task_id: str = Field(min_length=2, max_length=80)
+    conversation_id: str | None = Field(
+        default=None, min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    user_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def clean_query(raw: str) -> str:
@@ -335,7 +344,14 @@ def api_run(payload: RunRequest) -> dict[str, Any]:
                 detail="The corpus is empty. Run `python seed_data.py` first.",
             )
         try:
-            return execute_single(conn, query=query, task_id=task["id"], mode=payload.mode)
+            return execute_single(
+                conn,
+                query=query,
+                task_id=task["id"],
+                mode=payload.mode,
+                conversation_id=payload.conversation_id,
+                user_id=payload.user_id,
+            )
         except Exception as exc:
             telemetry.capture_exception(
                 exc, tags={"proofroute.mode": payload.mode, "proofroute.task_id": task["id"]}
@@ -354,7 +370,13 @@ def api_compare(payload: CompareRequest) -> dict[str, Any]:
                 detail="The corpus is empty. Run `python seed_data.py` first.",
             )
         try:
-            return execute_compare(conn, query=query, task_id=task["id"])
+            return execute_compare(
+                conn,
+                query=query,
+                task_id=task["id"],
+                conversation_id=payload.conversation_id,
+                user_id=payload.user_id,
+            )
         except Exception as exc:
             telemetry.capture_exception(
                 exc, tags={"proofroute.mode": "compare", "proofroute.task_id": task["id"]}
