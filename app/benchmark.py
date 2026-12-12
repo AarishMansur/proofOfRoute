@@ -59,6 +59,19 @@ def _grade(
         1 for item in checklist if item.get("status") == "UNSUPPORTED"
     )
     refused_count = len(answer.get("refused_items", [])) + (1 if answer.get("refused") else 0)
+    pipeline = (answer.get("provenance") or {}).get("pipeline") or {}
+    retrieval = pipeline.get("retrieval") or (answer.get("provenance") or {}).get(
+        "retrieval"
+    ) or {}
+    extraction = pipeline.get("extraction") or {}
+    handoff = pipeline.get("handoff") or {}
+    pipeline_fields = {
+        "retrieved_sections": retrieval.get("section_count", 0),
+        "extracted_claims": extraction.get("claims", 0),
+        "provenance_preserved": handoff.get("provenance_preserved", 0),
+        "provenance_lost": handoff.get("provenance_lost", 0),
+        "handoff_fields_dropped": handoff.get("fields_dropped", []),
+    }
 
     if case["must_refuse"]:
         passed = bool(answer.get("refused"))
@@ -78,6 +91,7 @@ def _grade(
                 if passed
                 else "Answered instead of refusing an out-of-scope request."
             ),
+            **pipeline_fields,
         }
 
     expected = case["expected_keys"] or current_requirement_keys(conn, case["task_id"])
@@ -114,6 +128,7 @@ def _grade(
                 )
             )
         ),
+        **pipeline_fields,
     }
 
 
@@ -161,6 +176,12 @@ def _aggregate(case_results: list[dict[str, Any]], mode: str) -> dict[str, Any]:
             if unsupported_weight
             else 0.0
         ),
+        "retrieved_sections": sum(d.get("retrieved_sections", 0) for d in details),
+        "extracted_claims": sum(d.get("extracted_claims", 0) for d in details),
+        "provenance_preserved": sum(
+            d.get("provenance_preserved", 0) for d in details
+        ),
+        "provenance_lost": sum(d.get("provenance_lost", 0) for d in details),
     }
 
 
@@ -268,12 +289,21 @@ def run_benchmark(conn: sqlite3.Connection) -> dict[str, Any]:
                 - modes["evidence_first"]["overconfidence_gap"],
                 3,
             ),
+            "provenance_preserved_delta": (
+                modes["evidence_first"]["provenance_preserved"]
+                - modes["baseline"]["provenance_preserved"]
+            ),
         }
 
         summary = (
             f"Evidence-first passed {modes['evidence_first']['passed']} of "
             f"{modes['evidence_first']['cases']} cases versus "
             f"{modes['baseline']['passed']} of {modes['baseline']['cases']} for the baseline. "
+            f"Both agents retrieved {modes['baseline']['retrieved_sections']} passages and "
+            f"extracted {modes['baseline']['extracted_claims']} candidate claims; "
+            f"the baseline handoff preserved provenance for "
+            f"{modes['baseline']['provenance_preserved']} claims and the evidence-first "
+            f"handoff preserved it for {modes['evidence_first']['provenance_preserved']}. "
             f"Required coverage rose from {modes['baseline']['coverage_mean']:.0%} to "
             f"{modes['evidence_first']['coverage_mean']:.0%}; "
             f"{modes['baseline']['presented_unsupported']} unsupported claims were presented by "
@@ -307,6 +337,12 @@ def run_benchmark(conn: sqlite3.Connection) -> dict[str, Any]:
                 "proofroute.benchmark.refusal_accuracy_evidence": modes["evidence_first"][
                     "refusal_accuracy"
                 ],
+                "proofroute.benchmark.provenance_preserved_baseline": modes["baseline"][
+                    "provenance_preserved"
+                ],
+                "proofroute.benchmark.provenance_preserved_evidence": modes[
+                    "evidence_first"
+                ]["provenance_preserved"],
                 "proofroute.benchmark.modes": json.dumps(modes),
                 "gen_ai.output.messages": json.dumps(
                     [{"role": "assistant", "parts": [{"type": "text", "content": summary}]}]
@@ -371,4 +407,15 @@ def run_benchmark(conn: sqlite3.Connection) -> dict[str, Any]:
         "sentry_url": settings.trace_url(session.trace_id),
     }
     save_run(conn, run, run["spans"])
+    telemetry.capture_log(
+        "info",
+        "ProofRoute benchmark completed",
+        attributes={
+            "proofroute.kind": "benchmark",
+            "proofroute.trace.id": session.trace_id,
+            "proofroute.duration_ms": duration,
+            "proofroute.benchmark.case_count": len(cases),
+            "proofroute.benchmark.modes": len(modes),
+        },
+    )
     return run
