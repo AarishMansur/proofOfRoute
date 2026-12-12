@@ -113,3 +113,81 @@ def test_run_endpoint_rejects_unknown_task_and_mode(client):
     assert bad_mode.status_code == 422
 
 
+def test_compare_endpoint_shows_both_agents_in_one_trace(client):
+    response = client.post(
+        "/api/compare",
+        json={"query": PASSPORT_QUERY, "task_id": "passport_renewal"},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    answer = data["answer"]
+    assert answer["baseline"]["counts"]["UNSUPPORTED"] == 3
+    assert answer["evidence_first"]["counts"]["VERIFIED"] == 8
+    comparison = answer["comparison"]
+    assert comparison["unsupported_presented_baseline"] == 3
+    assert comparison["refused_evidence"] == 1
+    assert comparison["coverage_evidence"] == 1.0
+    assert answer["baseline"]["refused"] is False
+    assert answer["evidence_first"]["refused"] is False
+    assert len(data["spans"]) >= 28
+
+    trace_id = data["trace_id"]
+    trace = client.get(f"/api/traces/{trace_id}")
+    assert trace.status_code == 200
+    trace_data = trace.json()
+    assert len(trace_data["runs"]) == 1
+    assert trace_data["spans"]
+
+
+def test_scope_check_explains_refusal_without_a_model_call(client):
+    response = client.get(
+        "/api/scope-check",
+        params={
+            "task_id": "passport_renewal",
+            "query": "Can I get a same-day passport at the Atlasia embassy in another country?",
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["in_scope"] is False
+    assert "embassy" in data["reason"].lower()
+    assert "embassy" in data["hard_terms"]
+
+
+def test_run_history_and_run_detail(client):
+    created = client.post(
+        "/api/runs",
+        json={"query": PASSPORT_QUERY, "task_id": "passport_renewal", "mode": "evidence_first"},
+    ).json()
+
+    listing = client.get("/api/runs?limit=5")
+    assert listing.status_code == 200
+    runs = listing.json()["runs"]
+    assert any(run["id"] == created["id"] for run in runs)
+
+    detail = client.get(f"/api/runs/{created['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["answer"]["counts"]["VERIFIED"] == 8
+
+
+def test_benchmark_latest_returns_the_saved_run(client, benchmark_run):
+    response = client.get("/api/benchmark/latest")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["id"] == benchmark_run["id"]
+    assert data["answer"]["modes"]["evidence_first"]["pass_rate"] == 1.0
+    assert len(data["spans"]) > 200
+
+
+def test_diagnostics_reports_persisted_runs_and_spans(client):
+    response = client.get("/api/diagnostics")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["provider"] == "synthetic"
+    assert data["corpus"]["documents"] == 12
+    assert data["runs"] >= 1
+    assert data["spans"] >= 1
