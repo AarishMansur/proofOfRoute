@@ -261,7 +261,7 @@
         "<span><b>" + esc(corpus.documents || 0) + "</b> synthetic documents</span>" +
         "<span><b>" + esc(corpus.benchmark_cases || 0) + "</b> benchmark cases</span>" +
         "<span><b>4</b> evidence statuses</span>" +
-        '<span class="hero-rule">no evidence → no claim</span>';
+        '<span class="hero-rule">same pipeline · one lossy handoff</span>';
     }
     if (!config.seeded) {
       setStatus("The corpus is empty. Run `python seed_data.py` before asking for a checklist.", true);
@@ -350,6 +350,7 @@
     var docId = source && source.doc_id ? source.doc_id : null;
     var heading = (source && (source.section_heading || source.section_id)) || evidence.section_heading || evidence.section_id || "";
     var reason = item.reason || claim.reason || "";
+    var provenanceNote = claim.provenance_note || item.provenance_note || "";
     var requirementKey = claim.requirement_key || item.requirement_key || "";
 
     var sourceRow;
@@ -406,6 +407,7 @@
       "</div>" +
       '<h3 class="check-req">' + esc(item.requirement || claim.requirement || "") + "</h3>" +
       (reason ? '<p class="check-reason">' + esc(reason) + "</p>" : "") +
+      (provenanceNote ? '<p class="claim-provenance-note">' + icon("i-x") + esc(provenanceNote) + "</p>" : "") +
       '<div class="evidence-box">' + sourceRow + quoteHtml +
       '<div class="check-row">' + chips + "</div></div>" +
       '<div class="conf-pair">' + meter("Asserted", item.asserted_confidence, "asserted") + meter("Evidence", item.evidence_confidence, "evidence") + "</div>" +
@@ -461,15 +463,29 @@
   function provenanceCard(answer) {
     var provenance = answer.provenance || {};
     var retrieval = provenance.retrieval || null;
+    var pipeline = provenance.pipeline || {};
+    var extraction = pipeline.extraction || {};
+    var handoff = pipeline.handoff || {};
     var rows = [
       ["provider", provenance.provider || "unknown"],
       ["model", provenance.model || "unknown"],
       ["fallback", provenance.fallback ? "yes" : "no"]
     ];
+    if (pipeline.stages && pipeline.stages.length) {
+      rows.push(["pipeline", pipeline.stages.join(" → ")]);
+    }
     if (retrieval) {
       rows.push(["retrieval confidence", pct(retrieval.confidence)]);
-      rows.push(["retrieval sections", String(retrieval.sections ? retrieval.sections.length : 0)]);
+      rows.push(["retrieval sections", String(retrieval.section_count || (retrieval.sections ? retrieval.sections.length : 0))]);
       if (retrieval.in_scope !== undefined) { rows.push(["scope", retrieval.in_scope ? "in scope" : "refused"]); }
+    }
+    if (extraction.claims !== undefined) {
+      rows.push(["extracted claims", String(extraction.claims)]);
+    }
+    if (handoff.mode) {
+      rows.push(["handoff", String(handoff.mode).replace(/_/g, " ")]);
+      rows.push(["provenance preserved", String(handoff.provenance_preserved || 0)]);
+      if (handoff.provenance_lost) { rows.push(["provenance lost", String(handoff.provenance_lost)]); }
     }
     return '<section class="block"><div class="block-head"><div class="block-title">' + icon("i-tool") +
       'Run provenance</div><span class="block-note">local</span></div><div class="block-body"><div class="kv">' +
@@ -504,9 +520,16 @@
   function outcomeBanner(answer) {
     var counts = answer.counts || {};
     if (answer.mode === "baseline") {
-      if (counts.UNSUPPORTED) {
-        return banner("bad", plural(counts.UNSUPPORTED, "unsupported claim") + " shown as requirements",
-          "The baseline agent answered from model memory. It cites sources, but the audit found passages that do not exist, a superseded revision, and requirements absent from the corpus.");
+      var pipeline = (answer.provenance || {}).pipeline || {};
+      var extraction = pipeline.extraction || {};
+      var handoff = pipeline.handoff || {};
+      var retrieval = (answer.provenance || {}).retrieval || {};
+      if (handoff.mode === "lossy_display_packet") {
+        return banner("bad", plural(counts.UNSUPPORTED, "unverifiable claim") + " shown as requirements",
+          "The baseline retrieved " + esc(retrieval.section_count || 0) + " passages and extracted " +
+          esc(extraction.claims || 0) + " requirements, then its provenance handoff dropped " +
+          esc((handoff.fields_dropped || []).join(", ")) + ". The finalizer recovered " +
+          esc(handoff.doc_ids_recovered_by_title || 0) + " source titles but no verbatim quotes, so the shared verifier could not confirm any item.");
       }
       if (counts.STALE) {
         return banner("warn", plural(counts.STALE, "claim") + (Number(counts.STALE) === 1 ? " rests" : " rest") + " on a stale source",
@@ -591,8 +614,8 @@
         "Checklist</div><span class=\"block-note\">0 items</span></div><div class=\"block-body\"><p style=\"color:var(--muted);font-size:12px\">No requirement survived verification, so no checklist is shown. Refusing is the correct outcome.</p></div></section>";
     }
     var verified = items.filter(function (item) { return item.status === "VERIFIED"; }).length;
-    var title = answer.mode === "baseline" ? "Model checklist, audited" : "Checklist";
-    var note = plural(items.length, "item") + " · " + verified + " verified" + (answer.mode === "baseline" ? " · unfiltered" : "");
+    var title = answer.mode === "baseline" ? "Baseline checklist, audited" : "Checklist";
+    var note = plural(items.length, "item") + " · " + verified + " verified" + (answer.mode === "baseline" ? " · provenance lost" : "");
     return '<section class="block"><div class="block-head"><div class="block-title">' + icon("i-shield") +
       esc(title) + '</div><span class="block-note">' + esc(note) + '</span></div><div class="block-body">' +
       items.map(checkCard).join("") + "</div></section>";
@@ -645,13 +668,14 @@
       '<div class="run-side"><span class="mode-badge">' + esc(taskShort(answer.task_id || run.task_id)) + "</span>" +
       '<div class="run-meta-line"><span>' + esc(run.duration_ms || 0) + " ms</span><span class=\"meta-sep\">/</span>" + traceLink + "</div></div></div>" +
       '<div class="compare-grid">' +
-      '<div class="compare-side baseline"><h3>' + icon("i-spark") + "Baseline · no retrieval</h3>" +
+      '<div class="compare-side baseline"><h3>' + icon("i-spark") + "Baseline · lossy handoff</h3>" +
       '<div class="big-metrics">' + bigMetric("Claims", String(bCounts.total || 0), "") +
       bigMetric("Verified", String(bCounts.VERIFIED || 0), "bad") +
       bigMetric("Unsupported shown", String(bCounts.UNSUPPORTED || 0), "bad") + "</div>" +
       '<div class="compare-points"><span class="point-chip bad">' + esc(bCounts.STALE || 0) + " stale</span>" +
       '<span class="point-chip bad">' + esc(bCounts.NEEDS_REVIEW || 0) + " needs review</span>" +
-      '<span class="point-chip">' + pct(bCov.rate) + " coverage</span></div></div>" +
+      '<span class="point-chip">' + pct(bCov.rate) + " coverage</span>" +
+      '<span class="point-chip bad">' + esc(comparison.provenance_preserved_baseline || 0) + " provenance kept</span></div></div>" +
       '<div class="compare-vs">VS</div>' +
       '<div class="compare-side evidence"><h3>' + icon("i-shield") + "Evidence-first</h3>" +
       '<div class="big-metrics">' + bigMetric("Verified", String(eCounts.VERIFIED || 0), "good") +
@@ -659,12 +683,14 @@
       bigMetric("Coverage", pct(eCov.rate), "good") + "</div>" +
       '<div class="compare-points"><span class="point-chip good">' + esc((evidence.refused_items || []).length) + " withheld</span>" +
       '<span class="point-chip good">0 unsupported shown</span>' +
-      '<span class="point-chip">' + esc(eCounts.STALE || 0) + " stale</span></div></div></div>" +
+      '<span class="point-chip">' + esc(eCounts.STALE || 0) + " stale</span>" +
+      '<span class="point-chip good">' + esc(comparison.provenance_preserved_evidence || 0) + " provenance kept</span></div></div></div>" +
       '<div class="delta-strip">' +
       '<span class="delta-chip">verified <b>' + esc(comparison.verified_delta >= 0 ? "+" : "") + esc(comparison.verified_delta || 0) + "</b></span>" +
       '<span class="delta-chip">unsupported shown <b>' + esc(comparison.unsupported_presented_baseline || 0) + " → " + esc(comparison.unsupported_presented_evidence || 0) + "</b></span>" +
       '<span class="delta-chip">coverage <b>' + esc(pct(comparison.coverage_baseline)) + " → " + esc(pct(comparison.coverage_evidence)) + "</b></span>" +
       '<span class="delta-chip">grounding <b>' + signedPct(comparison.grounding_delta) + "</b></span>" +
+      '<span class="delta-chip">provenance preserved <b>' + esc(comparison.provenance_preserved_baseline || 0) + " → " + esc(comparison.provenance_preserved_evidence || 0) + "</b></span>" +
       "</div></section>" +
       '<div class="compare-panels">' +
       '<div class="compare-col"><div class="compare-col-head"><h3>Baseline checklist</h3>' + modeBadge("baseline", "as shown to the user") + "</div>" + baselineChecklist + "</div>" +
@@ -819,7 +845,8 @@
 
   function benchmarkModeCard(mode, metrics) {
     var cls = mode === "baseline" ? "baseline" : "evidence";
-    var label = mode === "baseline" ? "Baseline · no retrieval" : "Evidence-first";
+    var label = mode === "baseline" ? "Baseline · lossy handoff" : "Evidence-first · lossless handoff";
+    var handoff = mode === "baseline" ? (metrics.provenance_lost || 0) + " lost" : (metrics.provenance_preserved || 0) + " kept";
     return '<article class="mode-card ' + cls + '"><div class="mode-card-head"><h3>' + label + '</h3>' +
       '<span class="score">' + esc(metrics.passed) + "/" + esc(metrics.cases) + " passed</span></div>" +
       '<div class="metric-rows">' +
@@ -834,7 +861,10 @@
       '<span class="point-chip good">' + esc(metrics.verified_total) + " verified</span>" +
       '<span class="point-chip bad">' + esc(metrics.unsupported_total) + " unsupported</span>" +
       '<span class="point-chip">' + esc(metrics.stale_total) + " stale</span>" +
-      '<span class="point-chip">' + esc(metrics.needs_review_total) + " review</span></div></article>";
+      '<span class="point-chip">' + esc(metrics.needs_review_total) + " review</span></div>" +
+      '<div class="compare-points"><span class="point-chip">' + esc(metrics.retrieved_sections || 0) + " passages retrieved</span>" +
+      '<span class="point-chip">' + esc(metrics.extracted_claims || 0) + " claims extracted</span>" +
+      '<span class="point-chip ' + (mode === "baseline" ? "bad" : "good") + '">provenance ' + esc(handoff) + "</span></div></article>";
   }
 
   function passBadge(passed) {
@@ -874,6 +904,7 @@
       '<span class="delta-chip">unsupported shown <b>−' + esc(comparison.presented_unsupported_reduction || 0) + "</b></span>" +
       '<span class="delta-chip">refusal accuracy <b>' + signedPct(comparison.refusal_accuracy_delta) + "</b></span>" +
       '<span class="delta-chip">overconfidence <b>−' + (Number(comparison.overconfidence_gap_delta) || 0).toFixed(2) + "</b></span>" +
+      '<span class="delta-chip">provenance preserved <b>+' + esc(comparison.provenance_preserved_delta || 0) + "</b></span>" +
       "</div>" +
       '<div class="bench-table-wrap"><div class="bench-table-head"><h3>Case-by-case audit</h3>' +
       '<span class="block-note">' + esc(cases.length) + " cases · passes need 90% required coverage and no unsupported items</span></div>" +
