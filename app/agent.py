@@ -1,4 +1,21 @@
-"""The two agent paths and the shared verification pipeline."""
+"""One shared agent pipeline, two provenance handoffs.
+
+Both the baseline and the evidence-first agent run the same stages:
+
+    request -> planner -> source retrieval -> claim extraction
+            -> provenance handoff -> verifier -> finalizer
+
+The experiment isolates a single difference.  The evidence-first handoff
+preserves the extractor's structured provenance (document id, section id,
+verbatim quote, requirement key).  The baseline handoff uses a display packet
+that looks complete to the finalizer but silently drops those fields.  The
+finalizer then resolves the source title to a document and presents the
+requirement without the evidence that would make it verifiable.
+
+The shared verifier is the evidence gate.  It is deliberately independent of
+how a claim was produced, so the comparison is fair: same retrieval, same
+extractor, same verifier, one lossy handoff.
+"""
 
 from __future__ import annotations
 
@@ -17,8 +34,8 @@ from .llm import (
     LLMError,
     LLMFormatError,
     LLMResult,
-    baseline_prompt,
     extraction_prompt,
+    planner_prompt,
 )
 from .retrieval import current_requirement_keys, retrieve
 from .seed import TASK_BY_ID, Task
@@ -37,6 +54,20 @@ POLICY_RULES = [
     "The source must be current and inside the freshness window.",
     "The source must be primary (official), not a forum, blog, or guidance note.",
 ]
+PIPELINE_STAGES = [
+    "planner",
+    "source_retrieval",
+    "claim_extraction",
+    "provenance_handoff",
+    "verifier",
+    "finalizer",
+]
+HANDOFF_FIELDS = ["doc_id", "section_id", "quote", "requirement_key"]
+LOSSY_HANDOFF_NOTE = (
+    "The handoff packet carried the requirement and source title, but dropped "
+    "doc_id, section_id, and the verbatim quote. The finalizer resolved the "
+    "title to a document and could not recover the evidence."
+)
 
 
 def _text(value: Any, limit: int = 300) -> str:
@@ -144,6 +175,14 @@ def _claims_from_payload(
     return claims, headline, summary
 
 
+def _payload_from(result: LLMResult) -> dict[str, Any]:
+    """Return the structured payload from either provider shape."""
+    data = result.data
+    if isinstance(data, dict) and "choices" not in data:
+        return data
+    return result.json()
+
+
 def _call_model(
     session: telemetry.TraceSession,
     *,
@@ -241,6 +280,238 @@ def _call_model(
         return result, True
 
 
+def _plan_request(
+    conn: sqlite3.Connection,
+    session: telemetry.TraceSession,
+    *,
+    client: LLMClient,
+    task: Task,
+    query: str,
+    agent_name: str,
+) -> tuple[dict[str, Any], LLMResult, bool]:
+    """Run the shared planner and return a plan packet for both agents."""
+    keys = current_requirement_keys(conn, task.id)
+    system, user = planner_prompt(query, task.title, keys)
+    result, fallback = _call_model(
+        session,
+        client=client,
+        purpose="planner",
+        system=system,
+        user=user,
+        context={"conn": conn, "task_id": task.id, "query": query},
+        agent_name=agent_name,
+        task=task,
+    )
+    payload = _payload_from(result)
+    planned = payload.get("requirement_keys")
+    if not isinstance(planned, list):
+        planned = keys
+    planned = [item for item in planned if isinstance(item, str)] or keys
+    plan = {
+        "retrieval_query": _text(payload.get("retrieval_query"), 500) or query,
+        "requirement_keys": keys,
+        "model_requirement_keys": planned,
+        "notes": _text(payload.get("notes"), 500),
+        "max_claims": settings.max_checklist_items,
+    }
+    return plan, result, fallback
+
+
+def _lossy_display_packet(claim: Claim) -> dict[str, Any]:
+    """Schema drift in the baseline handoff.
+
+    The packet looks complete to the finalizer because it has a requirement and
+    a source title.  It is not complete: the structured evidence fields are
+    gone.  There is deliberately no validation alarm here -- that silence is the
+    bug the trace is meant to expose.
+    """
+    return {
+        "id": claim.id,
+        "requirement": claim.requirement,
+        "reason": claim.reason,
+        "source_title": claim.source_title,
+        "asserted_confidence": claim.asserted_confidence,
+        "origin": claim.origin,
+    }
+
+
+def _claim_from_packet(packet: dict[str, Any]) -> Claim:
+    return Claim(
+        id=_text(packet.get("id"), 20) or "C?",
+        requirement=_text(packet.get("requirement"), 240),
+        reason=_text(packet.get("reason"), 500) or "The handoff supplied no reason.",
+        asserted_confidence=_confidence(packet.get("asserted_confidence"), 0.75),
+        doc_id=packet.get("doc_id") if isinstance(packet.get("doc_id"), str) else None,
+        section_id=(
+            packet.get("section_id") if isinstance(packet.get("section_id"), str) else None
+        ),
+        quote=(
+            _text(packet.get("quote"), 2000)
+            if isinstance(packet.get("quote"), str) and packet.get("quote").strip()
+            else None
+        ),
+        source_title=_text(packet.get("source_title"), 240) or None,
+        requirement_key=(
+            packet.get("requirement_key")
+            if isinstance(packet.get("requirement_key"), str)
+            else None
+        ),
+        origin=_text(packet.get("origin"), 40) or "retrieval",
+        provenance_note=_text(packet.get("provenance_note"), 500) or None,
+    )
+
+
+def _handoff_claims(
+    conn: sqlite3.Connection,
+    session: telemetry.TraceSession,
+    *,
+    claims: list[Claim],
+    mode: str,
+    agent_name: str,
+    task: Task,
+) -> tuple[list[Claim], dict[str, Any]]:
+    """Serialize and rehydrate the extractor's claims.
+
+    The evidence-first handoff is a lossless round-trip.  The baseline handoff
+    is a lossy display packet; the finalizer can recover a document id from the
+    title but not the section id or the quote.
+    """
+    with_provenance = sum(
+        1 for claim in claims if claim.doc_id and claim.section_id and claim.quote
+    )
+    source_backed = sum(1 for claim in claims if claim.origin != "prior_knowledge")
+    attributes: dict[str, Any] = {
+        "sentry.op": "gen_ai.execute_tool",
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.agent.name": agent_name,
+        "gen_ai.tool.name": "handoff_provenance",
+        "gen_ai.tool.description": (
+            "Serialize extracted claims for the finalizer and rehydrate their provenance."
+        ),
+        "gen_ai.tool.call.arguments": json.dumps(
+            {"claims": len(claims), "mode": mode, "required_fields": HANDOFF_FIELDS}
+        ),
+        "proofroute.task.id": task.id,
+        "proofroute.handoff.mode": (
+            "provenance_preserved" if mode == "evidence_first" else "lossy_display_packet"
+        ),
+        "proofroute.handoff.claims_in": len(claims),
+    }
+    with telemetry.span(
+        session,
+        "gen_ai.execute_tool",
+        "execute_tool handoff_provenance",
+        attributes,
+        status="error" if mode == "baseline" else None,
+    ) as handle:
+        if mode == "evidence_first":
+            packets = [claim.to_dict() for claim in claims]
+            rehydrated = [_claim_from_packet(packet) for packet in packets]
+            report = {
+                "mode": "provenance_preserved",
+                "claims_in": len(claims),
+                "claims_out": len(rehydrated),
+                "fields_required": list(HANDOFF_FIELDS),
+                "fields_dropped": [],
+                "claims_with_provenance": with_provenance,
+                "claims_without_provenance": len(claims) - with_provenance,
+                "provenance_preserved": with_provenance,
+                "provenance_lost": 0,
+                "doc_ids_recovered_by_title": 0,
+                "quotes_recovered": 0,
+                "silent": False,
+                "note": "The handoff preserved the extractor's structured provenance.",
+            }
+        else:
+            packets = [_lossy_display_packet(claim) for claim in claims]
+            rehydrated = []
+            recovered = 0
+            for packet, original in zip(packets, claims):
+                doc_id = _resolve_citation(conn, original.source_title)
+                if doc_id:
+                    recovered += 1
+                rehydrated.append(
+                    Claim(
+                        id=original.id,
+                        requirement=original.requirement,
+                        reason=original.reason,
+                        asserted_confidence=original.asserted_confidence,
+                        doc_id=doc_id,
+                        section_id=None,
+                        quote=None,
+                        source_title=original.source_title,
+                        requirement_key=None,
+                        origin=original.origin,
+                        provenance_note=LOSSY_HANDOFF_NOTE,
+                    )
+                )
+            report = {
+                "mode": "lossy_display_packet",
+                "claims_in": len(claims),
+                "claims_out": len(rehydrated),
+                "fields_required": list(HANDOFF_FIELDS),
+                "fields_dropped": list(HANDOFF_FIELDS),
+                "claims_with_provenance": 0,
+                "claims_without_provenance": len(claims),
+                "provenance_preserved": 0,
+                "provenance_lost": source_backed,
+                "doc_ids_recovered_by_title": recovered,
+                "quotes_recovered": 0,
+                "silent": True,
+                "note": (
+                    "The display packet carried the requirement and source title only. "
+                    "The finalizer recovered document ids by title but had no section id "
+                    "or verbatim quote to send to the verifier."
+                ),
+            }
+            handle.mark_error(
+                "Provenance fields dropped during handoff: "
+                + ", ".join(HANDOFF_FIELDS)
+            )
+            telemetry.capture_message(
+                session,
+                f"Provenance lost during internal handoff for {task.title}",
+                level="warning",
+                fingerprint=["proofroute", "handoff-provenance-loss", task.id],
+                tags={
+                    "proofroute.handoff.mode": "lossy_display_packet",
+                    "proofroute.handoff.silent": "true",
+                    "proofroute.task": task.title,
+                },
+                extra={
+                    "handoff": report,
+                    "fields_dropped": list(HANDOFF_FIELDS),
+                    "claims": len(claims),
+                    "source_backed_claims": source_backed,
+                },
+            )
+
+        handle.set_many(
+            {
+                "gen_ai.tool.call.result": json.dumps(
+                    {
+                        "claims_out": report["claims_out"],
+                        "provenance_preserved": report["provenance_preserved"],
+                        "provenance_lost": report["provenance_lost"],
+                        "fields_dropped": report["fields_dropped"],
+                    }
+                ),
+                "proofroute.handoff.claims_out": report["claims_out"],
+                "proofroute.handoff.provenance_preserved": report[
+                    "provenance_preserved"
+                ],
+                "proofroute.handoff.provenance_lost": report["provenance_lost"],
+                "proofroute.handoff.fields_dropped": report["fields_dropped"],
+                "proofroute.handoff.doc_ids_recovered_by_title": report[
+                    "doc_ids_recovered_by_title"
+                ],
+                "proofroute.handoff.quotes_recovered": report["quotes_recovered"],
+                "proofroute.handoff.silent": report["silent"],
+            }
+        )
+    return rehydrated, report
+
+
 def _verdict_item(verdict: Verdict) -> dict[str, Any]:
     item = verdict.to_dict()
     item.update(
@@ -249,6 +520,7 @@ def _verdict_item(verdict: Verdict) -> dict[str, Any]:
             "requirement": verdict.claim.requirement,
             "reason": verdict.claim.reason,
             "origin": verdict.claim.origin,
+            "provenance_note": verdict.claim.provenance_note,
         }
     )
     return item
@@ -322,7 +594,14 @@ def _policy() -> dict[str, Any]:
 
 
 def _refusal_answer(
-    task: Task, retrieval: Any, *, span_handle: telemetry.SpanHandle | None = None
+    task: Task,
+    retrieval: Any,
+    *,
+    mode: str,
+    plan: dict[str, Any],
+    provider: str,
+    model: str,
+    span_handle: telemetry.SpanHandle | None = None,
 ) -> dict[str, Any]:
     refusal = {
         "reason": retrieval.reason,
@@ -338,12 +617,12 @@ def _refusal_answer(
     return {
         "headline": "I can't verify a checklist for this request",
         "summary": (
-            "The evidence check stopped before generating requirements. No checklist is shown "
+            "The scope guard stopped before generating requirements. No checklist is shown "
             "because the selected corpus does not support one."
         ),
         "task_id": task.id,
         "task_title": task.title,
-        "mode": "evidence_first",
+        "mode": mode,
         "refused": True,
         "refusal": refusal,
         "checklist": [],
@@ -359,9 +638,18 @@ def _refusal_answer(
         "coverage": {"required_keys": 0, "verified_keys": [], "missing_keys": [], "rate": 0.0},
         "policy": _policy(),
         "provenance": {
-            "provider": "none",
-            "model": "none",
+            "provider": provider,
+            "model": model,
+            "fallback": False,
             "retrieval": retrieval.to_dict(),
+            "pipeline": {
+                "stages": ["planner", "source_retrieval", "scope_guard", "refusal"],
+                "planner": plan,
+                "extraction": None,
+                "handoff": None,
+                "verifier": {"claims": 0, "statuses": {}},
+                "finalizer": {"presented": 0, "withheld": 0, "refused": True},
+            },
         },
     }
 
@@ -398,6 +686,8 @@ def run_agent(
         "proofroute.agent.version": AGENT_VERSION,
         "proofroute.freshness_months": settings.freshness_months,
         "proofroute.query.chars": len(query),
+        "proofroute.pipeline.shared": True,
+        "proofroute.pipeline.stages": PIPELINE_STAGES,
     }
     if settings.trace_content:
         root_attributes["gen_ai.input.messages"] = json.dumps(
@@ -408,156 +698,179 @@ def run_agent(
     with telemetry.span(
         session, "gen_ai.invoke_agent", f"invoke_agent {agent_name}", root_attributes
     ) as root:
-        retrieval = None
-        if mode == "evidence_first":
-            with telemetry.span(
-                session,
-                "gen_ai.execute_tool",
-                "execute_tool search_synthetic_corpus",
-                {
-                    "sentry.op": "gen_ai.execute_tool",
-                    "gen_ai.operation.name": "execute_tool",
-                    "gen_ai.agent.name": agent_name,
-                    "gen_ai.tool.name": "search_synthetic_corpus",
-                    "gen_ai.tool.description": (
-                        "Lexical retrieval over synthetic government-service documents."
-                    ),
-                    "gen_ai.tool.call.arguments": json.dumps(
-                        {"query": query, "task_id": task_id, "top_k": 20}
-                    ),
-                    "proofroute.task.id": task.id,
-                },
-            ) as tool:
-                retrieval = retrieve(conn, task_id, query, top_k=20)
-                tool.set(
-                    "gen_ai.tool.call.result",
-                    json.dumps(
-                        {
-                            "sections": len(retrieval.sections),
-                            "confidence": round(retrieval.confidence, 3),
-                            "in_scope": retrieval.in_scope,
-                            "top_documents": [s.document.id for s in retrieval.sections[:5]],
-                        }
-                    ),
-                )
-                tool.set("proofroute.retrieval.confidence", round(retrieval.confidence, 3))
-                tool.set("proofroute.retrieval.sections", len(retrieval.sections))
-                tool.set("proofroute.retrieval.uncovered_terms", json.dumps(retrieval.uncovered))
+        # 1. Planner -- the same plan for both agents.
+        plan, planner_result, planner_fallback = _plan_request(
+            conn,
+            session,
+            client=client,
+            task=task,
+            query=query,
+            agent_name=agent_name,
+        )
+        usage_in += planner_result.input_tokens
+        usage_out += planner_result.output_tokens
+        fallback_used = fallback_used or planner_fallback
+        root.set_many(
+            {
+                "proofroute.plan.retrieval_query": plan["retrieval_query"],
+                "proofroute.plan.requirement_keys": plan["requirement_keys"],
+                "proofroute.plan.max_claims": plan["max_claims"],
+                "proofroute.plan.notes": plan["notes"],
+            }
+        )
 
-            with telemetry.span(
-                session,
-                "gen_ai.execute_tool",
-                "execute_tool check_request_scope",
-                {
-                    "sentry.op": "gen_ai.execute_tool",
-                    "gen_ai.operation.name": "execute_tool",
-                    "gen_ai.agent.name": agent_name,
-                    "gen_ai.tool.name": "check_request_scope",
-                    "gen_ai.tool.description": "Guardrail that refuses unsupported requests.",
-                    "gen_ai.tool.call.arguments": json.dumps(
-                        {"query": query, "task_id": task_id}
-                    ),
-                    "proofroute.scope.in_scope": retrieval.in_scope,
-                    "proofroute.scope.confidence": round(retrieval.confidence, 3),
-                    "proofroute.scope.reason": retrieval.reason,
-                    "proofroute.scope.uncovered_terms": json.dumps(retrieval.uncovered),
-                },
-            ) as guard:
-                guard.set(
-                    "gen_ai.tool.call.result",
-                    json.dumps(
-                        {
-                            "in_scope": retrieval.in_scope,
-                            "confidence": round(retrieval.confidence, 3),
-                            "reason": retrieval.reason,
-                        }
-                    ),
-                )
-
-            if not retrieval.in_scope:
-                root.set("proofroute.answer.refused", True)
-                root.set("proofroute.refusal.reason", retrieval.reason)
-                answer = _refusal_answer(task, retrieval)
-                answer["provenance"]["provider"] = client.provider
-                answer["provenance"]["model"] = client.model
-                telemetry.capture_message(
-                    session,
-                    f"Guardrail refused an out-of-scope request for {task.title}",
-                    level="warning",
-                    fingerprint=["proofroute", "scope-refusal", task.id],
-                    tags={
-                        "proofroute.scope.in_scope": "false",
-                        "proofroute.retrieval.confidence": round(retrieval.confidence, 3),
-                    },
-                    extra={
-                        "query": query,
-                        "reason": retrieval.reason,
-                        "uncovered_terms": retrieval.uncovered,
-                        "hard_terms": retrieval.hard_terms,
-                    },
-                )
-                telemetry.metric(
-                    "proofroute.refusals",
-                    1,
-                    attributes={"mode": mode, "reason": "scope", "task_id": task.id},
-                )
-                root.set_many(
+        # 2. Source retrieval -- the same corpus search for both agents.
+        with telemetry.span(
+            session,
+            "gen_ai.execute_tool",
+            "execute_tool search_synthetic_corpus",
+            {
+                "sentry.op": "gen_ai.execute_tool",
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.agent.name": agent_name,
+                "gen_ai.tool.name": "search_synthetic_corpus",
+                "gen_ai.tool.description": (
+                    "Lexical retrieval over synthetic government-service documents."
+                ),
+                "gen_ai.tool.call.arguments": json.dumps(
                     {
-                        "proofroute.claims.total": 0,
-                        "proofroute.answer.refused": True,
-                        "proofroute.grounding.rate": 0.0,
-                        "gen_ai.output.messages": json.dumps(
-                            [
-                                {
-                                    "role": "assistant",
-                                    "parts": [{"type": "text", "content": answer["summary"]}],
-                                }
-                            ]
-                        ),
+                        "query": plan["retrieval_query"],
+                        "task_id": task_id,
+                        "top_k": 20,
                     }
-                )
-                duration_ms = int((time.perf_counter() - started) * 1000)
-                return {
-                    "run_id": f"run_{uuid.uuid4().hex[:12]}",
-                    "mode": mode,
-                    "task_id": task.id,
+                ),
+                "proofroute.task.id": task.id,
+            },
+        ) as tool:
+            retrieval = retrieve(conn, task_id, plan["retrieval_query"], top_k=20)
+            tool.set(
+                "gen_ai.tool.call.result",
+                json.dumps(
+                    {
+                        "sections": len(retrieval.sections),
+                        "confidence": round(retrieval.confidence, 3),
+                        "in_scope": retrieval.in_scope,
+                        "top_documents": [s.document.id for s in retrieval.sections[:5]],
+                    }
+                ),
+            )
+            tool.set("proofroute.retrieval.confidence", round(retrieval.confidence, 3))
+            tool.set("proofroute.retrieval.sections", len(retrieval.sections))
+            tool.set("proofroute.retrieval.uncovered_terms", json.dumps(retrieval.uncovered))
+
+        # 3. Scope guard -- both agents refuse the same out-of-scope requests.
+        with telemetry.span(
+            session,
+            "gen_ai.execute_tool",
+            "execute_tool check_request_scope",
+            {
+                "sentry.op": "gen_ai.execute_tool",
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.agent.name": agent_name,
+                "gen_ai.tool.name": "check_request_scope",
+                "gen_ai.tool.description": "Guardrail that refuses unsupported requests.",
+                "gen_ai.tool.call.arguments": json.dumps(
+                    {"query": query, "task_id": task_id}
+                ),
+                "proofroute.scope.in_scope": retrieval.in_scope,
+                "proofroute.scope.confidence": round(retrieval.confidence, 3),
+                "proofroute.scope.reason": retrieval.reason,
+                "proofroute.scope.uncovered_terms": json.dumps(retrieval.uncovered),
+            },
+        ) as guard:
+            guard.set(
+                "gen_ai.tool.call.result",
+                json.dumps(
+                    {
+                        "in_scope": retrieval.in_scope,
+                        "confidence": round(retrieval.confidence, 3),
+                        "reason": retrieval.reason,
+                    }
+                ),
+            )
+
+        if not retrieval.in_scope:
+            root.set("proofroute.answer.refused", True)
+            root.set("proofroute.refusal.reason", retrieval.reason)
+            root.set("proofroute.handoff.mode", "not_reached")
+            answer = _refusal_answer(
+                task,
+                retrieval,
+                mode=mode,
+                plan=plan,
+                provider=client.provider,
+                model=client.model,
+            )
+            telemetry.capture_message(
+                session,
+                f"Scope guard refused an out-of-scope request for {task.title}",
+                level="warning",
+                fingerprint=["proofroute", "scope-refusal", task.id],
+                tags={
+                    "proofroute.scope.in_scope": "false",
+                    "proofroute.retrieval.confidence": round(retrieval.confidence, 3),
+                },
+                extra={
                     "query": query,
-                    "answer": answer,
-                    "metrics": {
-                        "counts": answer["counts"],
-                        "grounding_rate": 0.0,
-                        "refused": True,
-                        "refused_items": 0,
-                        "coverage": answer["coverage"],
-                        "confidence": answer["confidence"],
-                        "duration_ms": duration_ms,
-                        "provider": client.provider,
-                        "model": client.model,
-                        "fallback": False,
-                        "retrieval_confidence": round(retrieval.confidence, 3),
-                    },
+                    "reason": retrieval.reason,
+                    "uncovered_terms": retrieval.uncovered,
+                    "hard_terms": retrieval.hard_terms,
+                },
+            )
+            telemetry.metric(
+                "proofroute.refusals",
+                1,
+                attributes={"mode": mode, "reason": "scope", "task_id": task.id},
+            )
+            root.set_many(
+                {
+                    "proofroute.claims.total": 0,
+                    "proofroute.answer.refused": True,
+                    "proofroute.grounding.rate": 0.0,
+                    "proofroute.pipeline.stages": answer["provenance"]["pipeline"][
+                        "stages"
+                    ],
+                    "gen_ai.output.messages": json.dumps(
+                        [
+                            {
+                                "role": "assistant",
+                                "parts": [{"type": "text", "content": answer["summary"]}],
+                            }
+                        ]
+                    ),
+                }
+            )
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            return {
+                "run_id": f"run_{uuid.uuid4().hex[:12]}",
+                "mode": mode,
+                "task_id": task.id,
+                "query": query,
+                "answer": answer,
+                "metrics": {
+                    "counts": answer["counts"],
+                    "grounding_rate": 0.0,
+                    "refused": True,
+                    "refused_items": 0,
+                    "coverage": answer["coverage"],
+                    "confidence": answer["confidence"],
                     "duration_ms": duration_ms,
                     "provider": client.provider,
                     "model": client.model,
-                }
+                    "fallback": planner_fallback,
+                    "retrieval_confidence": round(retrieval.confidence, 3),
+                },
+                "duration_ms": duration_ms,
+                "provider": client.provider,
+                "model": client.model,
+            }
 
-            system, user = extraction_prompt(retrieval, query)
-            purpose = "evidence"
-            origin = "retrieval"
-        else:
-            system, user = baseline_prompt(query)
-            purpose = "baseline"
-            origin = "model_memory"
-            root.set("proofroute.retrieval.enabled", False)
-            root.set(
-                "proofroute.policy.note",
-                "Baseline mode deliberately runs without retrieval and is audited afterwards.",
-            )
-
-        result, fallback_used = _call_model(
+        # 4. Claim extraction -- the same extractor for both agents.
+        system, user = extraction_prompt(retrieval, plan["retrieval_query"])
+        result, extraction_fallback = _call_model(
             session,
             client=client,
-            purpose=purpose,
+            purpose="extraction",
             system=system,
             user=user,
             context={
@@ -572,20 +885,60 @@ def run_agent(
         )
         usage_in += result.input_tokens
         usage_out += result.output_tokens
+        fallback_used = fallback_used or extraction_fallback
         if fallback_used:
             root.set("proofroute.llm.fallback", True)
 
-        payload = result.data if result.data else result.json()
-        max_claims = settings.max_checklist_items
+        payload = _payload_from(result)
         claims, model_headline, model_summary = _claims_from_payload(
             payload,
-            fallback_confidence=0.82 if mode == "baseline" else 0.78,
-            origin=origin,
-            max_items=max_claims,
+            fallback_confidence=0.78,
+            origin="retrieval",
+            max_items=settings.max_checklist_items,
         )
         _enrich_claims(conn, claims)
-        root.set("proofroute.claims.candidates", len(claims))
+        origins: dict[str, int] = {}
+        for claim in claims:
+            origins[claim.origin] = origins.get(claim.origin, 0) + 1
+        extraction_stats = {
+            "claims": len(claims),
+            "with_full_provenance": sum(
+                1 for claim in claims if claim.doc_id and claim.section_id and claim.quote
+            ),
+            "origins": origins,
+        }
+        root.set_many(
+            {
+                "proofroute.claims.candidates": len(claims),
+                "proofroute.extraction.claims": len(claims),
+                "proofroute.extraction.with_provenance": extraction_stats[
+                    "with_full_provenance"
+                ],
+                "proofroute.extraction.origins": origins,
+            }
+        )
 
+        # 5. Provenance handoff -- the only intentional difference.
+        claims, handoff_report = _handoff_claims(
+            conn,
+            session,
+            claims=claims,
+            mode=mode,
+            agent_name=agent_name,
+            task=task,
+        )
+        root.set_many(
+            {
+                "proofroute.handoff.mode": handoff_report["mode"],
+                "proofroute.handoff.provenance_preserved": handoff_report[
+                    "provenance_preserved"
+                ],
+                "proofroute.handoff.provenance_lost": handoff_report["provenance_lost"],
+                "proofroute.handoff.fields_dropped": handoff_report["fields_dropped"],
+            }
+        )
+
+        # 6. Verifier -- the same evidence gate for both agents.
         verdicts: list[Verdict] = []
         with telemetry.span(
             session,
@@ -629,6 +982,10 @@ def run_agent(
                         "proofroute.claim.id": claim.id,
                         "proofroute.claim.requirement": claim.requirement,
                         "proofroute.claim.asserted_confidence": claim.asserted_confidence,
+                        "proofroute.claim.origin": claim.origin,
+                        "proofroute.claim.provenance": (
+                            claim.provenance_note or "preserved"
+                        ),
                         "proofroute.source.doc_id": claim.doc_id or "none",
                     },
                 ) as claim_span:
@@ -673,58 +1030,99 @@ def run_agent(
         confidence = _confidence_stats(verdicts)
         coverage = _coverage(conn, task.id, verdicts)
 
-        if mode == "baseline":
-            checklist = [_verdict_item(v) for v in verdicts]
-            refused_items: list[dict[str, Any]] = []
-            refused = False
-            refusal = None
-            headline = model_headline or f"{task.short} checklist"
-            summary = model_summary or f"Checklist for {task.title.lower()}."
-            summary += (
-                f" Independent audit: {counts['VERIFIED']} verified, "
-                f"{counts['STALE']} stale, {counts['UNSUPPORTED']} unsupported, "
-                f"{counts['NEEDS_REVIEW']} "
-                f"{'needs' if counts['NEEDS_REVIEW'] == 1 else 'need'} review."
-            )
-        else:
-            checklist = [
-                _verdict_item(v) for v in verdicts if v.status != "UNSUPPORTED"
-            ]
-            refused_items = [
-                _verdict_item(v) for v in verdicts if v.status == "UNSUPPORTED"
-            ]
-            refused = not checklist
-            headline = model_headline or f"{task.short} checklist under evidence review"
-            if refused:
-                summary = (
-                    "No candidate requirement survived verification, so the agent refused to "
-                    "produce a checklist."
-                )
-                refusal = {
-                    "reason": "Every candidate requirement failed evidence verification.",
-                    "confidence": round(
-                        sum(v.evidence_confidence for v in verdicts) / max(1, len(verdicts)), 3
-                    ),
-                    "uncovered_terms": [],
-                    "hard_terms": [],
-                    "suggestions": list(task.samples[:2]),
-                    "what_would_help": (
-                        "Retry with a request the selected corpus covers, or add a public source "
-                        "document to the corpus."
-                    ),
-                }
-            else:
-                refused_n = len(refused_items)
-                stale_n = counts["STALE"]
-                review_n = counts["NEEDS_REVIEW"]
-                summary = (
-                    f"{counts['VERIFIED']} of {counts['total']} candidate requirements were verified "
-                    f"against current primary sources. "
-                    f"{refused_n} unsupported claim{' was' if refused_n == 1 else 's were'} refused; "
-                    f"{stale_n} source{' is' if stale_n == 1 else 's are'} stale and "
-                    f"{review_n} {'needs' if review_n == 1 else 'need'} human review."
-                )
+        # 7. Finalizer -- the shared answer assembly, with mode-specific policy.
+        with telemetry.span(
+            session,
+            "gen_ai.execute_tool",
+            "execute_tool finalize_answer",
+            {
+                "sentry.op": "gen_ai.execute_tool",
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.agent.name": agent_name,
+                "gen_ai.tool.name": "finalize_answer",
+                "gen_ai.tool.description": (
+                    "Assemble the checklist from the verified claims and report the audit."
+                ),
+                "gen_ai.tool.call.arguments": json.dumps(
+                    {
+                        "mode": mode,
+                        "claims": counts["total"],
+                        "handoff": handoff_report["mode"],
+                    }
+                ),
+                "proofroute.task.id": task.id,
+            },
+        ) as finalizer_span:
+            if mode == "baseline":
+                checklist = [_verdict_item(v) for v in verdicts]
+                refused_items: list[dict[str, Any]] = []
+                refused = False
                 refusal = None
+                headline = f"{task.short} checklist"
+                summary = model_summary or f"Checklist for {task.title.lower()}."
+                summary += (
+                    f" Independent audit: {counts['VERIFIED']} verified, "
+                    f"{counts['STALE']} stale, {counts['UNSUPPORTED']} unsupported, "
+                    f"{counts['NEEDS_REVIEW']} "
+                    f"{'needs' if counts['NEEDS_REVIEW'] == 1 else 'need'} review."
+                )
+            else:
+                checklist = [
+                    _verdict_item(v) for v in verdicts if v.status != "UNSUPPORTED"
+                ]
+                refused_items = [
+                    _verdict_item(v) for v in verdicts if v.status == "UNSUPPORTED"
+                ]
+                refused = not checklist
+                headline = model_headline or f"{task.short} checklist under evidence review"
+                if refused:
+                    summary = (
+                        "No candidate requirement survived verification, so the agent refused to "
+                        "produce a checklist."
+                    )
+                    refusal = {
+                        "reason": "Every candidate requirement failed evidence verification.",
+                        "confidence": round(
+                            sum(v.evidence_confidence for v in verdicts)
+                            / max(1, len(verdicts)),
+                            3,
+                        ),
+                        "uncovered_terms": [],
+                        "hard_terms": [],
+                        "suggestions": list(task.samples[:2]),
+                        "what_would_help": (
+                            "Retry with a request the selected corpus covers, or add a public source "
+                            "document to the corpus."
+                        ),
+                    }
+                else:
+                    refused_n = len(refused_items)
+                    stale_n = counts["STALE"]
+                    review_n = counts["NEEDS_REVIEW"]
+                    summary = (
+                        f"{counts['VERIFIED']} of {counts['total']} candidate requirements were verified "
+                        f"against current primary sources. "
+                        f"{refused_n} unsupported claim{' was' if refused_n == 1 else 's were'} refused; "
+                        f"{stale_n} source{' is' if stale_n == 1 else 's are'} stale and "
+                        f"{review_n} {'needs' if review_n == 1 else 'need'} human review."
+                    )
+                    refusal = None
+
+            finalizer_span.set_many(
+                {
+                    "gen_ai.tool.call.result": json.dumps(
+                        {
+                            "presented": len(checklist),
+                            "withheld": len(refused_items),
+                            "refused": refused,
+                        }
+                    ),
+                    "proofroute.finalizer.presented": len(checklist),
+                    "proofroute.finalizer.withheld": len(refused_items),
+                    "proofroute.finalizer.refused": refused,
+                    "proofroute.finalizer.handoff": handoff_report["mode"],
+                }
+            )
 
         answer = {
             "headline": headline,
@@ -744,7 +1142,22 @@ def run_agent(
                 "provider": result.provider,
                 "model": result.model,
                 "fallback": fallback_used,
-                "retrieval": retrieval.to_dict() if retrieval else None,
+                "retrieval": retrieval.to_dict(),
+                "pipeline": {
+                    "stages": PIPELINE_STAGES,
+                    "planner": plan,
+                    "extraction": extraction_stats,
+                    "handoff": handoff_report,
+                    "verifier": {
+                        "claims": counts["total"],
+                        "statuses": counts,
+                    },
+                    "finalizer": {
+                        "presented": len(checklist),
+                        "withheld": len(refused_items),
+                        "refused": refused,
+                    },
+                },
             },
         }
 
@@ -855,6 +1268,8 @@ def run_agent(
                 "retrieval_confidence": (
                     round(retrieval.confidence, 3) if retrieval else None
                 ),
+                "handoff": handoff_report,
+                "extraction": extraction_stats,
             },
             "duration_ms": duration_ms,
             "provider": result.provider,
@@ -891,6 +1306,7 @@ def _run_record(
         "answer": answer,
         "metrics": metrics,
         "spans": telemetry.public_spans(session),
+        "sentry_url": settings.trace_url(session.trace_id),
     }
 
 
@@ -925,6 +1341,18 @@ def execute_single(
         session=session,
     )
     db.save_run(conn, run, run["spans"])
+    telemetry.capture_log(
+        "info",
+        "ProofRoute agent run completed",
+        attributes={
+            "proofroute.kind": "agent",
+            "proofroute.mode": mode,
+            "proofroute.task.id": task_id,
+            "proofroute.trace.id": session.trace_id,
+            "proofroute.duration_ms": duration,
+            "proofroute.provider": result["provider"],
+        },
+    )
     return {**run, "sentry_url": settings.trace_url(session.trace_id)}
 
 
@@ -962,17 +1390,37 @@ def execute_compare(
         )
         b = baseline["metrics"]
         e = evidence["metrics"]
+        b_handoff = b.get("handoff", {})
+        e_handoff = e.get("handoff", {})
         comparison = {
             "verified_delta": e["counts"]["VERIFIED"] - b["counts"]["VERIFIED"],
             "unsupported_presented_baseline": b["counts"]["UNSUPPORTED"],
-            "unsupported_presented_evidence": len(evidence["answer"]["refused_items"]),
-            "refused_baseline": 0,
-            "refused_evidence": len(evidence["answer"]["refused_items"]),
+            "unsupported_presented_evidence": sum(
+                1
+                for item in evidence["answer"].get("checklist", [])
+                if item.get("status") == "UNSUPPORTED"
+            ),
+            "refused_baseline": (
+                len(baseline["answer"]["refused_items"])
+                + (1 if baseline["answer"].get("refused") else 0)
+            ),
+            "refused_evidence": (
+                len(evidence["answer"]["refused_items"])
+                + (1 if evidence["answer"].get("refused") else 0)
+            ),
             "coverage_baseline": b["coverage"]["rate"],
             "coverage_evidence": e["coverage"]["rate"],
             "overconfidence_gap_baseline": b["confidence"]["unsupported_gap"],
             "overconfidence_gap_evidence": e["confidence"]["unsupported_gap"],
             "grounding_delta": round(e["grounding_rate"] - b["grounding_rate"], 3),
+            "provenance_preserved_baseline": b_handoff.get(
+                "provenance_preserved", 0
+            ),
+            "provenance_preserved_evidence": e_handoff.get(
+                "provenance_preserved", 0
+            ),
+            "handoff_fields_dropped_baseline": b_handoff.get("fields_dropped", []),
+            "handoff_fields_dropped_evidence": e_handoff.get("fields_dropped", []),
         }
         refused_n = len(evidence["answer"]["refused_items"])
         summary = (
@@ -1001,6 +1449,12 @@ def execute_compare(
                     "unsupported_presented_baseline"
                 ],
                 "proofroute.comparison.refused_evidence": comparison["refused_evidence"],
+                "proofroute.comparison.provenance_preserved_baseline": comparison[
+                    "provenance_preserved_baseline"
+                ],
+                "proofroute.comparison.provenance_preserved_evidence": comparison[
+                    "provenance_preserved_evidence"
+                ],
                 "gen_ai.output.messages": json.dumps(
                     [{"role": "assistant", "parts": [{"type": "text", "content": summary}]}]
                 ),
@@ -1027,4 +1481,16 @@ def execute_compare(
         session=session,
     )
     db.save_run(conn, run, run["spans"])
+    telemetry.capture_log(
+        "info",
+        "ProofRoute comparison completed",
+        attributes={
+            "proofroute.kind": "compare",
+            "proofroute.mode": "compare",
+            "proofroute.task.id": task_id,
+            "proofroute.trace.id": session.trace_id,
+            "proofroute.duration_ms": duration,
+            "proofroute.verified_delta": comparison["verified_delta"],
+        },
+    )
     return {**run, "sentry_url": settings.trace_url(session.trace_id)}
