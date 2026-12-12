@@ -25,3 +25,18 @@ def test_every_task_has_three_documents(conn):
         assert len(db.load_documents(conn, task.id)) == 3
 
 
+def test_benchmark_has_both_in_scope_and_refusal_cases():
+    kinds = [case["kind"] for case in BENCHMARK_CASES]
+    assert kinds.count("in_scope") == 5
+    assert kinds.count("refusal") == 5
+    assert all(case["must_refuse"] for case in BENCHMARK_CASES if case["kind"] == "refusal")
+    assert all(not case["must_refuse"] for case in BENCHMARK_CASES if case["kind"] == "in_scope")
+
+
+def test_disclaimer_and_policy_are_explicit():
+    assert DISCLAIMER == (
+        "This is a technical demonstration using synthetic/public documents. "
+        "It is not official advice."
+    )
+    assert len(POLICY_RULES) == 4
+    assert all(rule.endswith(".") for rule in POLICY_RULES)
