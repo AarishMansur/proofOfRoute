@@ -61,6 +61,11 @@ class Settings:
         "SENTRY_TRACE_URL_TEMPLATE",
         "https://sentry.io/explore/traces/trace/{trace_id}/",
     )
+    # Opaque id used for the Conversations user column. The demo has no auth,
+    # so this defaults to a stable, non-PII value.
+    demo_user_id: str = os.getenv("PROOFROUTE_USER_ID", "proofroute-demo-user").strip() or (
+        "proofroute-demo-user"
+    )
 
     # --- LLM --------------------------------------------------------------
     llm_provider: str = os.getenv("LLM_PROVIDER", "auto").strip().lower()
