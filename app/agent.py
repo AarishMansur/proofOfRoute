@@ -1,0 +1,1030 @@
+"""The two agent paths and the shared verification pipeline."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import time
+import uuid
+from typing import Any
+
+from . import AGENT_VERSION, db, telemetry
+from .config import settings
+from .llm import (
+    LLMClient,
+    LLMError,
+    LLMFormatError,
+    LLMResult,
+    baseline_prompt,
+    extraction_prompt,
+)
+from .retrieval import current_requirement_keys, retrieve
+from .seed import TASK_BY_ID, Task
+from .types import Claim, Verdict
+from .verifier import audit_claim
+
+log = logging.getLogger("proofroute.agent")
+
+DISCLAIMER = (
+    "This is a technical demonstration using synthetic/public documents. "
+    "It is not official advice."
+)
+POLICY_RULES = [
+    "The quote must appear verbatim in the cited section.",
+    "The passage must support the claim without adding numbers or months.",
+    "The source must be current and inside the freshness window.",
+    "The source must be primary (official), not a forum, blog, or guidance note.",
+]
+
+
+def _text(value: Any, limit: int = 300) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"\s+", " ", value).strip()
+    return cleaned[:limit]
+
+
+def _confidence(value: Any, default: float = 0.75) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, number))
+
+
+def _resolve_citation(conn: sqlite3.Connection, title: str | None) -> str | None:
+    if not title:
+        return None
+    needle = re.sub(r"\s+", " ", title).strip().lower()
+    if len(needle) < 8:
+        return None
+    for doc in db.load_documents(conn):
+        candidate = doc.title.strip().lower()
+        if needle == candidate or (needle in candidate and len(needle) >= 12) or (
+            candidate in needle and len(candidate) >= 12
+        ):
+            return doc.id
+    return None
+
+
+def _enrich_claims(conn: sqlite3.Connection, claims: list[Claim]) -> None:
+    """Attach section ids and requirement keys when the model omitted them."""
+    for claim in claims:
+        if claim.section_id:
+            section = db.get_section(conn, claim.section_id)
+            if section:
+                claim.requirement_key = claim.requirement_key or section.requirement_key
+                claim.doc_id = claim.doc_id or section.doc_id
+                continue
+        if not claim.doc_id and claim.source_title:
+            resolved = _resolve_citation(conn, claim.source_title)
+            if resolved:
+                claim.doc_id = resolved
+        if claim.doc_id and not claim.section_id and claim.quote:
+            normalized = re.sub(r"\s+", " ", claim.quote).strip().lower()
+            for section in db.load_sections(conn, doc_ids=[claim.doc_id]):
+                if normalized and normalized in re.sub(r"\s+", " ", section.text).lower():
+                    claim.section_id = section.id
+                    claim.requirement_key = claim.requirement_key or section.requirement_key
+                    break
+
+
+def _claims_from_payload(
+    payload: dict[str, Any],
+    *,
+    fallback_confidence: float,
+    origin: str,
+    max_items: int,
+) -> tuple[list[Claim], str, str]:
+    raw_claims = payload.get("claims")
+    if not isinstance(raw_claims, list):
+        raise LLMFormatError("The model response has no 'claims' array.")
+    claims: list[Claim] = []
+    for index, raw in enumerate(raw_claims[: max_items * 2], start=1):
+        if not isinstance(raw, dict):
+            continue
+        requirement = _text(raw.get("requirement"), 240)
+        if len(requirement) < 4:
+            continue
+        doc_id = raw.get("doc_id") if isinstance(raw.get("doc_id"), str) else None
+        section_id = raw.get("section_id") if isinstance(raw.get("section_id"), str) else None
+        quote = raw.get("quote")
+        quote = _text(quote, 2000) if isinstance(quote, str) and quote.strip() else None
+        claim_origin = raw.get("origin")
+        if claim_origin not in {"retrieval", "model_memory", "prior_knowledge"}:
+            claim_origin = origin
+        claims.append(
+            Claim(
+                id=f"C{index}",
+                requirement=requirement,
+                reason=_text(raw.get("reason"), 500) or "The model gave no reason.",
+                asserted_confidence=_confidence(
+                    raw.get("asserted_confidence"), fallback_confidence
+                ),
+                doc_id=doc_id or None,
+                section_id=section_id or None,
+                quote=quote,
+                source_title=_text(raw.get("source_title"), 240) or None,
+                requirement_key=(
+                    raw.get("requirement_key")
+                    if isinstance(raw.get("requirement_key"), str)
+                    else None
+                ),
+                origin=claim_origin,
+            )
+        )
+        if len(claims) >= max_items:
+            break
+    if not claims:
+        raise LLMFormatError("The model returned no usable checklist items.")
+    headline = _text(payload.get("headline"), 140)
+    summary = _text(payload.get("summary"), 700)
+    return claims, headline, summary
+
+
+def _call_model(
+    session: telemetry.TraceSession,
+    *,
+    client: LLMClient,
+    purpose: str,
+    system: str,
+    user: str,
+    context: dict[str, Any],
+    agent_name: str,
+    task: Task,
+) -> tuple[LLMResult, bool]:
+    """Call the model, falling back to the deterministic provider on failure."""
+    input_messages = [{"role": "user", "parts": [{"type": "text", "content": user}]}]
+    attributes: dict[str, Any] = {
+        "sentry.op": "gen_ai.chat",
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": client.provider,
+        "gen_ai.request.model": client.model,
+        "gen_ai.agent.name": agent_name,
+        "gen_ai.pipeline.name": "proofroute",
+        "gen_ai.request.temperature": settings.llm_temperature,
+        "gen_ai.request.max_tokens": settings.llm_max_tokens,
+        "proofroute.llm.purpose": purpose,
+        "proofroute.task.id": task.id,
+    }
+    if settings.trace_content:
+        attributes["gen_ai.system_instructions"] = system
+        attributes["gen_ai.input.messages"] = json.dumps(input_messages, ensure_ascii=False)
+
+    try:
+        with telemetry.span(
+            session, "gen_ai.chat", f"chat {client.model}", attributes
+        ) as handle:
+            result = client.complete(
+                purpose=purpose, system=system, user=user, context=context
+            )
+            handle.set_many(
+                {
+                    "gen_ai.response.model": result.model,
+                    "gen_ai.usage.input_tokens": result.input_tokens,
+                    "gen_ai.usage.output_tokens": result.output_tokens,
+                    "gen_ai.usage.total_tokens": result.total_tokens,
+                    "gen_ai.response.finish_reasons": json.dumps(["stop"]),
+                    "proofroute.llm.latency_ms": result.latency_ms,
+                }
+            )
+            if settings.trace_content:
+                handle.set(
+                    "gen_ai.output.messages",
+                    json.dumps(
+                        [
+                            {
+                                "role": "assistant",
+                                "parts": [{"type": "text", "content": result.text}],
+                            }
+                        ],
+                        ensure_ascii=False,
+                    ),
+                )
+            return result, False
+    except Exception as exc:
+        telemetry.capture_exception(
+            exc,
+            tags={
+                "proofroute.mode": session.mode,
+                "proofroute.task_id": session.task_id,
+                "proofroute.failure": "llm_call",
+            },
+        )
+        log.warning("Model call failed, using the synthetic provider: %s", exc)
+        fallback = LLMClient(force_synthetic=True)
+        fallback_attributes = {
+            **attributes,
+            "sentry.op": "gen_ai.chat",
+            "gen_ai.provider.name": "synthetic",
+            "gen_ai.request.model": fallback.model,
+            "proofroute.llm.fallback": True,
+            "proofroute.llm.fallback_reason": type(exc).__name__,
+        }
+        with telemetry.span(
+            session, "gen_ai.chat", f"chat {fallback.model} (fallback)", fallback_attributes
+        ) as handle:
+            result = fallback.complete(
+                purpose=purpose, system=system, user=user, context=context
+            )
+            handle.set_many(
+                {
+                    "gen_ai.response.model": result.model,
+                    "gen_ai.usage.input_tokens": result.input_tokens,
+                    "gen_ai.usage.output_tokens": result.output_tokens,
+                    "gen_ai.usage.total_tokens": result.total_tokens,
+                    "proofroute.llm.fallback": True,
+                }
+            )
+        return result, True
+
+
+def _verdict_item(verdict: Verdict) -> dict[str, Any]:
+    item = verdict.to_dict()
+    item.update(
+        {
+            "id": verdict.claim.id,
+            "requirement": verdict.claim.requirement,
+            "reason": verdict.claim.reason,
+            "origin": verdict.claim.origin,
+        }
+    )
+    return item
+
+
+def _counts(verdicts: list[Verdict]) -> dict[str, int]:
+    counts = {"total": len(verdicts), "VERIFIED": 0, "UNSUPPORTED": 0, "STALE": 0, "NEEDS_REVIEW": 0}
+    for verdict in verdicts:
+        counts[verdict.status] = counts.get(verdict.status, 0) + 1
+    return counts
+
+
+def _coverage(
+    conn: sqlite3.Connection, task_id: str, verdicts: list[Verdict]
+) -> dict[str, Any]:
+    required = current_requirement_keys(conn, task_id)
+    verified_keys = {
+        v.claim.requirement_key
+        for v in verdicts
+        if v.status == "VERIFIED" and v.claim.requirement_key
+    }
+    covered = [key for key in required if key in verified_keys]
+    return {
+        "required_keys": len(required),
+        "verified_keys": covered,
+        "missing_keys": [key for key in required if key not in verified_keys],
+        "rate": round(len(covered) / len(required), 3) if required else 1.0,
+    }
+
+
+def _confidence_stats(verdicts: list[Verdict]) -> dict[str, Any]:
+    if not verdicts:
+        return {
+            "asserted_mean": 0.0,
+            "evidence_mean": 0.0,
+            "overconfidence_gap": 0.0,
+            "unsupported_asserted_mean": 0.0,
+            "unsupported_evidence_mean": 0.0,
+        }
+    asserted = sum(v.claim.asserted_confidence for v in verdicts) / len(verdicts)
+    evidence = sum(v.evidence_confidence for v in verdicts) / len(verdicts)
+    unsupported = [v for v in verdicts if v.status == "UNSUPPORTED"]
+    unsupported_asserted = (
+        sum(v.claim.asserted_confidence for v in unsupported) / len(unsupported)
+        if unsupported
+        else 0.0
+    )
+    unsupported_evidence = (
+        sum(v.evidence_confidence for v in unsupported) / len(unsupported)
+        if unsupported
+        else 0.0
+    )
+    return {
+        "asserted_mean": round(asserted, 3),
+        "evidence_mean": round(evidence, 3),
+        "overconfidence_gap": round(asserted - evidence, 3),
+        "unsupported_asserted_mean": round(unsupported_asserted, 3),
+        "unsupported_evidence_mean": round(unsupported_evidence, 3),
+        "unsupported_gap": round(unsupported_asserted - unsupported_evidence, 3),
+    }
+
+
+def _policy() -> dict[str, Any]:
+    return {
+        "disclaimer": DISCLAIMER,
+        "freshness_months": settings.freshness_months,
+        "min_scope_confidence": settings.min_scope_confidence,
+        "rules": POLICY_RULES,
+        "synthetic_corpus": True,
+    }
+
+
+def _refusal_answer(
+    task: Task, retrieval: Any, *, span_handle: telemetry.SpanHandle | None = None
+) -> dict[str, Any]:
+    refusal = {
+        "reason": retrieval.reason,
+        "confidence": round(retrieval.confidence, 3),
+        "uncovered_terms": retrieval.uncovered,
+        "hard_terms": retrieval.hard_terms,
+        "suggestions": list(task.samples[:2]),
+        "what_would_help": (
+            "Upload or select a public document that covers this request, or rephrase it using "
+            "the services described in the selected corpus."
+        ),
+    }
+    return {
+        "headline": "I can't verify a checklist for this request",
+        "summary": (
+            "The evidence check stopped before generating requirements. No checklist is shown "
+            "because the selected corpus does not support one."
+        ),
+        "task_id": task.id,
+        "task_title": task.title,
+        "mode": "evidence_first",
+        "refused": True,
+        "refusal": refusal,
+        "checklist": [],
+        "refused_items": [],
+        "counts": {
+            "total": 0,
+            "VERIFIED": 0,
+            "UNSUPPORTED": 0,
+            "STALE": 0,
+            "NEEDS_REVIEW": 0,
+        },
+        "confidence": _confidence_stats([]),
+        "coverage": {"required_keys": 0, "verified_keys": [], "missing_keys": [], "rate": 0.0},
+        "policy": _policy(),
+        "provenance": {
+            "provider": "none",
+            "model": "none",
+            "retrieval": retrieval.to_dict(),
+        },
+    }
+
+
+def run_agent(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    task_id: str,
+    mode: str,
+    session: telemetry.TraceSession,
+    as_of: Any | None = None,
+    persist: bool = False,
+) -> dict[str, Any]:
+    """Run one agent path inside an existing trace session."""
+    task = TASK_BY_ID[task_id]
+    agent_name = "ProofRoute Evidence Agent" if mode == "evidence_first" else "ProofRoute Baseline Agent"
+    started = time.perf_counter()
+    client = LLMClient()
+    fallback_used = False
+    usage_in = 0
+    usage_out = 0
+
+    root_attributes: dict[str, Any] = {
+        "sentry.op": "gen_ai.invoke_agent",
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": agent_name,
+        "gen_ai.pipeline.name": "proofroute",
+        "gen_ai.request.model": client.model,
+        "gen_ai.provider.name": client.provider,
+        "proofroute.mode": mode,
+        "proofroute.task.id": task.id,
+        "proofroute.task.title": task.title,
+        "proofroute.agent.version": AGENT_VERSION,
+        "proofroute.freshness_months": settings.freshness_months,
+        "proofroute.query.chars": len(query),
+    }
+    if settings.trace_content:
+        root_attributes["gen_ai.input.messages"] = json.dumps(
+            [{"role": "user", "parts": [{"type": "text", "content": query}]}],
+            ensure_ascii=False,
+        )
+
+    with telemetry.span(
+        session, "gen_ai.invoke_agent", f"invoke_agent {agent_name}", root_attributes
+    ) as root:
+        retrieval = None
+        if mode == "evidence_first":
+            with telemetry.span(
+                session,
+                "gen_ai.execute_tool",
+                "execute_tool search_synthetic_corpus",
+                {
+                    "sentry.op": "gen_ai.execute_tool",
+                    "gen_ai.operation.name": "execute_tool",
+                    "gen_ai.agent.name": agent_name,
+                    "gen_ai.tool.name": "search_synthetic_corpus",
+                    "gen_ai.tool.description": (
+                        "Lexical retrieval over synthetic government-service documents."
+                    ),
+                    "gen_ai.tool.call.arguments": json.dumps(
+                        {"query": query, "task_id": task_id, "top_k": 20}
+                    ),
+                    "proofroute.task.id": task.id,
+                },
+            ) as tool:
+                retrieval = retrieve(conn, task_id, query, top_k=20)
+                tool.set(
+                    "gen_ai.tool.call.result",
+                    json.dumps(
+                        {
+                            "sections": len(retrieval.sections),
+                            "confidence": round(retrieval.confidence, 3),
+                            "in_scope": retrieval.in_scope,
+                            "top_documents": [s.document.id for s in retrieval.sections[:5]],
+                        }
+                    ),
+                )
+                tool.set("proofroute.retrieval.confidence", round(retrieval.confidence, 3))
+                tool.set("proofroute.retrieval.sections", len(retrieval.sections))
+                tool.set("proofroute.retrieval.uncovered_terms", json.dumps(retrieval.uncovered))
+
+            with telemetry.span(
+                session,
+                "gen_ai.execute_tool",
+                "execute_tool check_request_scope",
+                {
+                    "sentry.op": "gen_ai.execute_tool",
+                    "gen_ai.operation.name": "execute_tool",
+                    "gen_ai.agent.name": agent_name,
+                    "gen_ai.tool.name": "check_request_scope",
+                    "gen_ai.tool.description": "Guardrail that refuses unsupported requests.",
+                    "gen_ai.tool.call.arguments": json.dumps(
+                        {"query": query, "task_id": task_id}
+                    ),
+                    "proofroute.scope.in_scope": retrieval.in_scope,
+                    "proofroute.scope.confidence": round(retrieval.confidence, 3),
+                    "proofroute.scope.reason": retrieval.reason,
+                    "proofroute.scope.uncovered_terms": json.dumps(retrieval.uncovered),
+                },
+            ) as guard:
+                guard.set(
+                    "gen_ai.tool.call.result",
+                    json.dumps(
+                        {
+                            "in_scope": retrieval.in_scope,
+                            "confidence": round(retrieval.confidence, 3),
+                            "reason": retrieval.reason,
+                        }
+                    ),
+                )
+
+            if not retrieval.in_scope:
+                root.set("proofroute.answer.refused", True)
+                root.set("proofroute.refusal.reason", retrieval.reason)
+                answer = _refusal_answer(task, retrieval)
+                answer["provenance"]["provider"] = client.provider
+                answer["provenance"]["model"] = client.model
+                telemetry.capture_message(
+                    session,
+                    f"Guardrail refused an out-of-scope request for {task.title}",
+                    level="warning",
+                    fingerprint=["proofroute", "scope-refusal", task.id],
+                    tags={
+                        "proofroute.scope.in_scope": "false",
+                        "proofroute.retrieval.confidence": round(retrieval.confidence, 3),
+                    },
+                    extra={
+                        "query": query,
+                        "reason": retrieval.reason,
+                        "uncovered_terms": retrieval.uncovered,
+                        "hard_terms": retrieval.hard_terms,
+                    },
+                )
+                telemetry.metric(
+                    "proofroute.refusals",
+                    1,
+                    attributes={"mode": mode, "reason": "scope", "task_id": task.id},
+                )
+                root.set_many(
+                    {
+                        "proofroute.claims.total": 0,
+                        "proofroute.answer.refused": True,
+                        "proofroute.grounding.rate": 0.0,
+                        "gen_ai.output.messages": json.dumps(
+                            [
+                                {
+                                    "role": "assistant",
+                                    "parts": [{"type": "text", "content": answer["summary"]}],
+                                }
+                            ]
+                        ),
+                    }
+                )
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                return {
+                    "run_id": f"run_{uuid.uuid4().hex[:12]}",
+                    "mode": mode,
+                    "task_id": task.id,
+                    "query": query,
+                    "answer": answer,
+                    "metrics": {
+                        "counts": answer["counts"],
+                        "grounding_rate": 0.0,
+                        "refused": True,
+                        "refused_items": 0,
+                        "coverage": answer["coverage"],
+                        "confidence": answer["confidence"],
+                        "duration_ms": duration_ms,
+                        "provider": client.provider,
+                        "model": client.model,
+                        "fallback": False,
+                        "retrieval_confidence": round(retrieval.confidence, 3),
+                    },
+                    "duration_ms": duration_ms,
+                    "provider": client.provider,
+                    "model": client.model,
+                }
+
+            system, user = extraction_prompt(retrieval, query)
+            purpose = "evidence"
+            origin = "retrieval"
+        else:
+            system, user = baseline_prompt(query)
+            purpose = "baseline"
+            origin = "model_memory"
+            root.set("proofroute.retrieval.enabled", False)
+            root.set(
+                "proofroute.policy.note",
+                "Baseline mode deliberately runs without retrieval and is audited afterwards.",
+            )
+
+        result, fallback_used = _call_model(
+            session,
+            client=client,
+            purpose=purpose,
+            system=system,
+            user=user,
+            context={
+                "conn": conn,
+                "task_id": task_id,
+                "query": query,
+                "retrieval": retrieval,
+                "max_items": settings.max_checklist_items,
+            },
+            agent_name=agent_name,
+            task=task,
+        )
+        usage_in += result.input_tokens
+        usage_out += result.output_tokens
+        if fallback_used:
+            root.set("proofroute.llm.fallback", True)
+
+        payload = result.data if result.data else result.json()
+        max_claims = settings.max_checklist_items
+        claims, model_headline, model_summary = _claims_from_payload(
+            payload,
+            fallback_confidence=0.82 if mode == "baseline" else 0.78,
+            origin=origin,
+            max_items=max_claims,
+        )
+        _enrich_claims(conn, claims)
+        root.set("proofroute.claims.candidates", len(claims))
+
+        verdicts: list[Verdict] = []
+        with telemetry.span(
+            session,
+            "gen_ai.execute_tool",
+            "execute_tool audit_claims",
+            {
+                "sentry.op": "gen_ai.execute_tool",
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.agent.name": agent_name,
+                "gen_ai.tool.name": "audit_claims",
+                "gen_ai.tool.description": (
+                    "Check every claim against its cited passage, currency, and authority."
+                ),
+                "gen_ai.tool.call.arguments": json.dumps(
+                    {"claims": len(claims), "freshness_months": settings.freshness_months}
+                ),
+                "proofroute.task.id": task.id,
+            },
+        ) as audit_span:
+            for claim in claims:
+                with telemetry.span(
+                    session,
+                    "gen_ai.execute_tool",
+                    "execute_tool verify_claim_evidence",
+                    {
+                        "sentry.op": "gen_ai.execute_tool",
+                        "gen_ai.operation.name": "execute_tool",
+                        "gen_ai.agent.name": agent_name,
+                        "gen_ai.tool.name": "verify_claim_evidence",
+                        "gen_ai.tool.description": (
+                            "Resolve the citation, locate the verbatim quote, and classify the claim."
+                        ),
+                        "gen_ai.tool.call.arguments": json.dumps(
+                            {
+                                "claim_id": claim.id,
+                                "doc_id": claim.doc_id,
+                                "section_id": claim.section_id,
+                                "requirement": claim.requirement[:200],
+                            }
+                        ),
+                        "proofroute.claim.id": claim.id,
+                        "proofroute.claim.requirement": claim.requirement,
+                        "proofroute.claim.asserted_confidence": claim.asserted_confidence,
+                        "proofroute.source.doc_id": claim.doc_id or "none",
+                    },
+                ) as claim_span:
+                    verdict = audit_claim(conn, claim, as_of=as_of)
+                    verdicts.append(verdict)
+                    failed = [c.name for c in verdict.checks if not c.passed]
+                    claim_span.set_many(
+                        {
+                            "gen_ai.tool.call.result": json.dumps(
+                                {
+                                    "status": verdict.status,
+                                    "reason": verdict.status_reason,
+                                    "evidence_confidence": verdict.evidence_confidence,
+                                    "checks_failed": failed,
+                                }
+                            ),
+                            "proofroute.claim.status": verdict.status,
+                            "proofroute.claim.evidence_confidence": verdict.evidence_confidence,
+                            "proofroute.claim.confidence_gap": round(
+                                claim.asserted_confidence - verdict.evidence_confidence, 3
+                            ),
+                            "proofroute.checks.failed": json.dumps(failed),
+                            "proofroute.checks.passed": sum(1 for c in verdict.checks if c.passed),
+                            "proofroute.status.reason": verdict.status_reason,
+                        }
+                    )
+                    if verdict.status == "UNSUPPORTED":
+                        claim_span.mark_error(verdict.status_reason)
+
+            counts = _counts(verdicts)
+            audit_span.set_many(
+                {
+                    "gen_ai.tool.call.result": json.dumps(counts),
+                    "proofroute.claims.verified": counts["VERIFIED"],
+                    "proofroute.claims.unsupported": counts["UNSUPPORTED"],
+                    "proofroute.claims.stale": counts["STALE"],
+                    "proofroute.claims.needs_review": counts["NEEDS_REVIEW"],
+                }
+            )
+
+        counts = _counts(verdicts)
+        confidence = _confidence_stats(verdicts)
+        coverage = _coverage(conn, task.id, verdicts)
+
+        if mode == "baseline":
+            checklist = [_verdict_item(v) for v in verdicts]
+            refused_items: list[dict[str, Any]] = []
+            refused = False
+            refusal = None
+            headline = model_headline or f"{task.short} checklist"
+            summary = model_summary or f"Checklist for {task.title.lower()}."
+            summary += (
+                f" Independent audit: {counts['VERIFIED']} verified, "
+                f"{counts['STALE']} stale, {counts['UNSUPPORTED']} unsupported, "
+                f"{counts['NEEDS_REVIEW']} "
+                f"{'needs' if counts['NEEDS_REVIEW'] == 1 else 'need'} review."
+            )
+        else:
+            checklist = [
+                _verdict_item(v) for v in verdicts if v.status != "UNSUPPORTED"
+            ]
+            refused_items = [
+                _verdict_item(v) for v in verdicts if v.status == "UNSUPPORTED"
+            ]
+            refused = not checklist
+            headline = model_headline or f"{task.short} checklist under evidence review"
+            if refused:
+                summary = (
+                    "No candidate requirement survived verification, so the agent refused to "
+                    "produce a checklist."
+                )
+                refusal = {
+                    "reason": "Every candidate requirement failed evidence verification.",
+                    "confidence": round(
+                        sum(v.evidence_confidence for v in verdicts) / max(1, len(verdicts)), 3
+                    ),
+                    "uncovered_terms": [],
+                    "hard_terms": [],
+                    "suggestions": list(task.samples[:2]),
+                    "what_would_help": (
+                        "Retry with a request the selected corpus covers, or add a public source "
+                        "document to the corpus."
+                    ),
+                }
+            else:
+                refused_n = len(refused_items)
+                stale_n = counts["STALE"]
+                review_n = counts["NEEDS_REVIEW"]
+                summary = (
+                    f"{counts['VERIFIED']} of {counts['total']} candidate requirements were verified "
+                    f"against current primary sources. "
+                    f"{refused_n} unsupported claim{' was' if refused_n == 1 else 's were'} refused; "
+                    f"{stale_n} source{' is' if stale_n == 1 else 's are'} stale and "
+                    f"{review_n} {'needs' if review_n == 1 else 'need'} human review."
+                )
+                refusal = None
+
+        answer = {
+            "headline": headline,
+            "summary": summary,
+            "task_id": task.id,
+            "task_title": task.title,
+            "mode": mode,
+            "refused": refused,
+            "refusal": refusal,
+            "checklist": checklist,
+            "refused_items": refused_items,
+            "counts": counts,
+            "confidence": confidence,
+            "coverage": coverage,
+            "policy": _policy(),
+            "provenance": {
+                "provider": result.provider,
+                "model": result.model,
+                "fallback": fallback_used,
+                "retrieval": retrieval.to_dict() if retrieval else None,
+            },
+        }
+
+        # Grouped Sentry issues for every claim that could not be supported.
+        for verdict in verdicts:
+            if verdict.status == "UNSUPPORTED":
+                telemetry.report_verdict_event(
+                    session,
+                    verdict=verdict,
+                    task_title=task.title,
+                    blocked=mode == "evidence_first",
+                )
+
+        grounding_rate = (
+            round(counts["VERIFIED"] / counts["total"], 3) if counts["total"] else 0.0
+        )
+        root.set_many(
+            {
+                "proofroute.claims.total": counts["total"],
+                "proofroute.claims.verified": counts["VERIFIED"],
+                "proofroute.claims.unsupported": counts["UNSUPPORTED"],
+                "proofroute.claims.stale": counts["STALE"],
+                "proofroute.claims.needs_review": counts["NEEDS_REVIEW"],
+                "proofroute.grounding.rate": grounding_rate,
+                "proofroute.coverage.rate": coverage["rate"],
+                "proofroute.confidence.asserted_mean": confidence["asserted_mean"],
+                "proofroute.confidence.evidence_mean": confidence["evidence_mean"],
+                "proofroute.confidence.overconfidence_gap": confidence["overconfidence_gap"],
+                "proofroute.refused.items": len(refused_items),
+                "proofroute.answer.refused": refused,
+                "proofroute.provider": result.provider,
+                "proofroute.model": result.model,
+                "proofroute.llm.fallback": fallback_used,
+                "proofroute.retrieval.confidence": (
+                    round(retrieval.confidence, 3) if retrieval else None
+                ),
+                "gen_ai.usage.input_tokens": usage_in,
+                "gen_ai.usage.output_tokens": usage_out,
+                "gen_ai.usage.total_tokens": usage_in + usage_out,
+                "gen_ai.output.messages": json.dumps(
+                    [
+                        {
+                            "role": "assistant",
+                            "parts": [{"type": "text", "content": summary}],
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+            }
+        )
+
+        # Sentry metrics keep dashboards useful even when nobody opens a trace.
+        for status_name in ("VERIFIED", "UNSUPPORTED", "STALE", "NEEDS_REVIEW"):
+            if counts.get(status_name):
+                telemetry.metric(
+                    "proofroute.claims",
+                    counts[status_name],
+                    attributes={
+                        "status": status_name,
+                        "mode": mode,
+                        "task_id": task.id,
+                    },
+                )
+        telemetry.metric_distribution(
+            "proofroute.grounding_rate",
+            grounding_rate,
+            unit="ratio",
+            attributes={"mode": mode, "task_id": task.id},
+        )
+        telemetry.metric_distribution(
+            "proofroute.overconfidence_gap",
+            confidence["overconfidence_gap"],
+            unit="ratio",
+            attributes={"mode": mode, "task_id": task.id},
+        )
+        if refused or refused_items:
+            telemetry.metric(
+                "proofroute.refusals",
+                max(1, len(refused_items)),
+                attributes={"mode": mode, "reason": "evidence", "task_id": task.id},
+            )
+
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        telemetry.metric_distribution(
+            "proofroute.run_duration",
+            duration_ms,
+            unit="millisecond",
+            attributes={"mode": mode, "provider": result.provider},
+        )
+        return {
+            "run_id": f"run_{uuid.uuid4().hex[:12]}",
+            "mode": mode,
+            "task_id": task.id,
+            "query": query,
+            "answer": answer,
+            "metrics": {
+                "counts": counts,
+                "grounding_rate": grounding_rate,
+                "refused": refused,
+                "refused_items": len(refused_items),
+                "coverage": coverage,
+                "confidence": confidence,
+                "duration_ms": duration_ms,
+                "provider": result.provider,
+                "model": result.model,
+                "fallback": fallback_used,
+                "tokens": {"input": usage_in, "output": usage_out},
+                "retrieval_confidence": (
+                    round(retrieval.confidence, 3) if retrieval else None
+                ),
+            },
+            "duration_ms": duration_ms,
+            "provider": result.provider,
+            "model": result.model,
+        }
+
+
+def _run_record(
+    *,
+    mode: str,
+    task_id: str,
+    query: str,
+    answer: dict[str, Any],
+    metrics: dict[str, Any],
+    duration_ms: int,
+    provider: str,
+    model: str,
+    session: telemetry.TraceSession,
+    group_id: str | None = None,
+) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    return {
+        "id": f"run_{uuid.uuid4().hex[:16]}",
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "task_id": task_id,
+        "mode": mode,
+        "query": query,
+        "trace_id": session.trace_id,
+        "group_id": group_id,
+        "duration_ms": duration_ms,
+        "provider": provider,
+        "model": model,
+        "answer": answer,
+        "metrics": metrics,
+        "spans": telemetry.public_spans(session),
+    }
+
+
+def execute_single(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    task_id: str,
+    mode: str,
+    as_of: Any | None = None,
+) -> dict[str, Any]:
+    session = telemetry.new_session(kind="agent", query=query, task_id=task_id, mode=mode)
+    started = time.perf_counter()
+    result = run_agent(
+        conn,
+        query=query,
+        task_id=task_id,
+        mode=mode,
+        session=session,
+        as_of=as_of,
+    )
+    duration = int((time.perf_counter() - started) * 1000)
+    run = _run_record(
+        mode=mode,
+        task_id=task_id,
+        query=query,
+        answer=result["answer"],
+        metrics={**result["metrics"], "trace": session.summary()},
+        duration_ms=duration,
+        provider=result["provider"],
+        model=result["model"],
+        session=session,
+    )
+    db.save_run(conn, run, run["spans"])
+    return {**run, "sentry_url": settings.trace_url(session.trace_id)}
+
+
+def execute_compare(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    task_id: str,
+    as_of: Any | None = None,
+) -> dict[str, Any]:
+    task = TASK_BY_ID[task_id]
+    session = telemetry.new_session(kind="compare", query=query, task_id=task_id, mode="compare")
+    started = time.perf_counter()
+    with telemetry.span(
+        session,
+        "gen_ai.invoke_agent",
+        "invoke_agent ProofRoute Comparison",
+        {
+            "sentry.op": "gen_ai.invoke_agent",
+            "gen_ai.operation.name": "invoke_agent",
+            "gen_ai.agent.name": "ProofRoute Comparison",
+            "gen_ai.pipeline.name": "proofroute-comparison",
+            "proofroute.mode": "compare",
+            "proofroute.task.id": task.id,
+            "gen_ai.input.messages": json.dumps(
+                [{"role": "user", "parts": [{"type": "text", "content": query}]}]
+            ),
+        },
+    ) as root:
+        baseline = run_agent(
+            conn, query=query, task_id=task_id, mode="baseline", session=session, as_of=as_of
+        )
+        evidence = run_agent(
+            conn, query=query, task_id=task_id, mode="evidence_first", session=session, as_of=as_of
+        )
+        b = baseline["metrics"]
+        e = evidence["metrics"]
+        comparison = {
+            "verified_delta": e["counts"]["VERIFIED"] - b["counts"]["VERIFIED"],
+            "unsupported_presented_baseline": b["counts"]["UNSUPPORTED"],
+            "unsupported_presented_evidence": len(evidence["answer"]["refused_items"]),
+            "refused_baseline": 0,
+            "refused_evidence": len(evidence["answer"]["refused_items"]),
+            "coverage_baseline": b["coverage"]["rate"],
+            "coverage_evidence": e["coverage"]["rate"],
+            "overconfidence_gap_baseline": b["confidence"]["unsupported_gap"],
+            "overconfidence_gap_evidence": e["confidence"]["unsupported_gap"],
+            "grounding_delta": round(e["grounding_rate"] - b["grounding_rate"], 3),
+        }
+        refused_n = len(evidence["answer"]["refused_items"])
+        summary = (
+            f"Baseline verified {b['counts']['VERIFIED']} of {b['counts']['total']} claims; "
+            f"evidence-first verified {e['counts']['VERIFIED']} of {e['counts']['total']} and "
+            f"refused {refused_n} unsupported claim{'s' if refused_n != 1 else ''}."
+        )
+        answer = {
+            "headline": "Baseline vs evidence-first",
+            "summary": summary,
+            "task_id": task.id,
+            "task_title": task.title,
+            "mode": "compare",
+            "baseline": baseline["answer"],
+            "evidence_first": evidence["answer"],
+            "comparison": comparison,
+            "counts": evidence["answer"]["counts"],
+            "policy": _policy(),
+        }
+        root.set_many(
+            {
+                "proofroute.comparison.verified_delta": comparison["verified_delta"],
+                "proofroute.comparison.coverage_baseline": comparison["coverage_baseline"],
+                "proofroute.comparison.coverage_evidence": comparison["coverage_evidence"],
+                "proofroute.comparison.unsupported_baseline": comparison[
+                    "unsupported_presented_baseline"
+                ],
+                "proofroute.comparison.refused_evidence": comparison["refused_evidence"],
+                "gen_ai.output.messages": json.dumps(
+                    [{"role": "assistant", "parts": [{"type": "text", "content": summary}]}]
+                ),
+            }
+        )
+
+    duration = int((time.perf_counter() - started) * 1000)
+    metrics = {
+        "baseline": baseline["metrics"],
+        "evidence_first": evidence["metrics"],
+        "comparison": comparison,
+        "duration_ms": duration,
+        "trace": session.summary(),
+    }
+    run = _run_record(
+        mode="compare",
+        task_id=task_id,
+        query=query,
+        answer=answer,
+        metrics=metrics,
+        duration_ms=duration,
+        provider=f"{baseline['provider']}+{evidence['provider']}",
+        model=f"{baseline['model']} | {evidence['model']}",
+        session=session,
+    )
+    db.save_run(conn, run, run["spans"])
+    return {**run, "sentry_url": settings.trace_url(session.trace_id)}
