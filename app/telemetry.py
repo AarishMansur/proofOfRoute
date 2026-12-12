@@ -220,6 +220,8 @@ class TraceSession:
     query: str
     task_id: str
     mode: str
+    conversation_id: str = field(default_factory=lambda: f"conv_{uuid.uuid4().hex[:24]}")
+    user_id: str = field(default_factory=lambda: settings.demo_user_id)
     trace_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     root_span_id: str | None = None
     spans: list[dict[str, Any]] = field(default_factory=list)
@@ -244,6 +246,7 @@ class TraceSession:
     def summary(self) -> dict[str, Any]:
         return {
             "trace_id": self.trace_id,
+            "conversation_id": self.conversation_id,
             "span_count": len(self.spans),
             "sentry_url": settings.trace_url(self.trace_id),
             "sentry_enabled": settings.sentry_enabled,
@@ -251,8 +254,43 @@ class TraceSession:
         }
 
 
-def new_session(*, kind: str, query: str, task_id: str, mode: str) -> TraceSession:
-    return TraceSession(kind=kind, query=query, task_id=task_id, mode=mode)
+def _attach_identity(session: TraceSession) -> None:
+    """Attach conversation + user identity to the current Sentry scope.
+
+    Conversations group spans by ``gen_ai.conversation.id``; the user column is
+    populated from ``set_user``.  Both are no-ops when Sentry is not configured.
+    """
+    if not _tracing_enabled():
+        return
+    try:
+        sentry_sdk.ai.set_conversation_id(session.conversation_id)
+    except Exception:  # pragma: no cover - older SDKs without sentry_sdk.ai
+        log.debug("Could not set Sentry conversation id", exc_info=True)
+    try:
+        sentry_sdk.set_user({"id": session.user_id})
+    except Exception:  # pragma: no cover - defensive
+        log.debug("Could not set Sentry user", exc_info=True)
+
+
+def new_session(
+    *,
+    kind: str,
+    query: str,
+    task_id: str,
+    mode: str,
+    conversation_id: str | None = None,
+    user_id: str | None = None,
+) -> TraceSession:
+    session = TraceSession(
+        kind=kind,
+        query=query,
+        task_id=task_id,
+        mode=mode,
+        conversation_id=conversation_id or f"conv_{uuid.uuid4().hex[:24]}",
+        user_id=user_id or settings.demo_user_id,
+    )
+    _attach_identity(session)
+    return session
 
 
 @contextmanager
@@ -268,6 +306,10 @@ def span(
     attrs = _clean_attributes(attributes)
     attrs.setdefault("sentry.op", op)
     attrs.setdefault("proofroute.release", release_for_mode(session.mode))
+    # Every AI span carries the conversation id so Sentry can group the run
+    # into the Conversations timeline even with manual instrumentation.
+    if op.startswith("gen_ai."):
+        attrs.setdefault("gen_ai.conversation.id", session.conversation_id)
     local_span_id = uuid.uuid4().hex[:16]
     parent_span_id = session.parent_id()
     if parent_span_id is None and session.root_span_id is None:
