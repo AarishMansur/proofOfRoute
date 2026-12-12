@@ -101,6 +101,15 @@ def init_sentry() -> dict[str, Any]:
         status["enabled"] = True
         status["reason"] = f"sending traces to Sentry ({settings.sentry_environment})"
         log.info("Sentry initialised for environment=%s", settings.sentry_environment)
+        capture_log(
+            "info",
+            "ProofRoute Sentry SDK initialized",
+            attributes={
+                "proofroute.environment": settings.sentry_environment,
+                "proofroute.release": settings.sentry_release,
+                "proofroute.traces_sample_rate": settings.sentry_traces_sample_rate,
+            },
+        )
     except Exception as exc:  # pragma: no cover - configuration error path
         status["reason"] = f"Sentry initialisation failed: {exc}"
         log.warning("Sentry init failed: %s", exc)
@@ -318,6 +327,27 @@ def metric_distribution(
         sentry_sdk.metrics.distribution(name, value, unit=unit, attributes=cleaned)
     except Exception:
         pass
+
+
+def capture_log(
+    level: str,
+    message: str,
+    *,
+    attributes: dict[str, Any] | None = None,
+) -> None:
+    """Emit a high-signal structured log without adding PII or content."""
+    if not SENTRY_AVAILABLE or not settings.sentry_enabled:
+        return
+    cleaned = {
+        key: value
+        for key, value in (attributes or {}).items()
+        if isinstance(value, (str, int, float, bool))
+    }
+    try:
+        logger_method = getattr(sentry_sdk.logger, level)
+        logger_method(message, attributes=cleaned)
+    except Exception:
+        log.debug("Could not capture Sentry log", exc_info=True)
 
 
 def capture_message(
