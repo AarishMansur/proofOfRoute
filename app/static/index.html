@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080b14">
+  <meta name="description" content="ProofRoute: an evidence-first agent that turns synthetic government-service documents into cited checklists, and refuses what it cannot verify.">
+  <title>ProofRoute — answers with receipts</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.0">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1020'/%3E%3Cpath d='M8 22c5-1 6-12 16-12' stroke='%2334d6c0' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='22' r='3' fill='%238b7cff'/%3E%3Ccircle cx='24' cy='10' r='3' fill='%2334d6c0'/%3E%3C/svg%3E">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-route" viewBox="0 0 24 24"><path d="M5 19c6 0 5-14 14-14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="5" cy="19" r="2.4" fill="currentColor"/><circle cx="19" cy="5" r="2.4" fill="currentColor"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5.4c0 4.3-2.9 8-7 9.6-4.1-1.6-7-5.3-7-9.6V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8.8 12.2l2.1 2.1 4.4-4.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-shield-x" viewBox="0 0 24 24"><path d="M12 3l7 3v5.4c0 4.3-2.9 8-7 9.6-4.1-1.6-7-5.3-7-9.6V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7.7V12l3 1.9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.8 12S6.2 6.5 12 6.5 21.2 12 21.2 12 17.8 17.5 12 17.5 2.8 12 2.8 12z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h6.3L18 8.2v12.3H7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13 3.5v5h5M9.5 13h6M9.5 16.5h4.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-passport" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="9.5" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8.6 16.4h6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-cap" viewBox="0 0 24 24"><path d="M3 9.4L12 5l9 4.4-9 4.4L3 9.4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M6.5 11.4v4.2c0 1.6 2.5 2.9 5.5 2.9s5.5-1.3 5.5-2.9v-4.2M21 9.4v5.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+      <symbol id="i-briefcase" viewBox="0 0 24 24"><rect x="3.5" y="7.5" width="17" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 7.5V6a2 2 0 012-2h2a2 2 0 012 2v1.5M3.5 12.5h17M10.5 12.5v2h3v-2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+      <symbol id="i-id" viewBox="0 0 24 24"><rect x="2.8" y="5.5" width="18.4" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8.5" cy="11" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.7 15.7c.5-1.3 1.6-2 2.8-2s2.3.7 2.8 2M14 10h4.2M14 13h4.2M14 16h2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.7 5.1L19 10l-5.3 1.9L12 17l-1.7-5.1L5 10l5.3-1.9L12 3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M18.5 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7.7-2z" fill="currentColor"/></symbol>
+      <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.5 6.2a4.2 4.2 0 01-5.3 5.3L5 15.7a2.1 2.1 0 103 3l4.2-4.2a4.2 4.2 0 015.3-5.3l-2.5 2.5-2.5-2.5 2-2.9z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M15.5 8.5V6a1.5 1.5 0 00-1.5-1.5H6A1.5 1.5 0 004.5 6v8A1.5 1.5 0 006 15.5h2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 5h6v6M19 5l-8 8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 14.5V18a1.5 1.5 0 01-1.5 1.5H6A1.5 1.5 0 014.5 18V7.5A1.5 1.5 0 016 6h3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5l10 6.5-10 6.5z" fill="currentColor"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 4.8-9 4.8-9-4.8L12 3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M3.5 12.2L12 16.7l8.5-4.5M3.5 16l8.5 4.5 8.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+      <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 4v16M7 6h10M6 6l-3 7h6L6 6zM18 6l-3 7h6l-3-7zM9 20h6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="ProofRoute home">
+        <span class="brand-mark"><svg><use href="#i-route"></use></svg></span>
+        <span class="brand-name">ProofRoute</span>
+        <span class="brand-sub">evidence-first agent</span>
+      </a>
+      <div class="topbar-right">
+        <button class="pill" id="providerPill" type="button" title="Model provider">
+          <span class="dot" id="providerDot"></span>
+          <span id="providerText">checking provider…</span>
+        </button>
+        <button class="pill" id="sentryPill" type="button" title="Sentry tracing status">
+          <span class="dot" id="sentryDot"></span>
+          <span id="sentryText">checking Sentry…</span>
+        </button>
+        <button class="ghost-btn" id="corpusJump" type="button">
+          <svg><use href="#i-layers"></use></svg>
+          Corpus <span class="count" id="docCount">12</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="notice" role="note">
+      <svg class="notice-icon"><use href="#i-shield"></use></svg>
+      <p><strong>Technical demonstration.</strong> This is a technical demonstration using synthetic/public documents. It is not official advice.</p>
+      <span class="notice-tag">no personal data collected</span>
+    </div>
+
+    <main id="main">
+      <section class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow"><span class="pulse"></span> Sentry Agent Tracing Challenge</div>
+          <h1>Answers with receipts.<br><span class="grad">Or no answer at all.</span></h1>
+          <p class="lede">
+            ProofRoute turns synthetic government-service documents into an application checklist where every
+            requirement carries a verbatim quote, an effective date, and a verification status. The
+            <strong>baseline</strong> agent shows how confidently a model can invent requirements. The
+            <strong>evidence-first</strong> agent refuses what it cannot prove — and Sentry shows every step of both.
+          </p>
+          <div class="hero-meta" id="heroMeta">
+            <span><b>12</b> synthetic documents</span>
+            <span><b>10</b> benchmark cases</span>
+            <span><b>4</b> evidence statuses</span>
+            <span class="hero-rule">no evidence → no claim</span>
+          </div>
+        </div>
+        <aside class="gate-card" aria-label="Evidence gate policy">
+          <div class="gate-head">
+            <div class="gate-icon"><svg><use href="#i-shield"></use></svg></div>
+            <div>
+              <h2>Evidence gate</h2>
+              <p>Every claim must pass all six checks.</p>
+            </div>
+            <span class="gate-badge">policy v1</span>
+          </div>
+          <ul class="gate-list">
+            <li><span>1</span> Source resolves to the corpus</li>
+            <li><span>2</span> Section belongs to that source</li>
+            <li><span>3</span> Quote appears verbatim</li>
+            <li><span>4</span> Claim adds no missing numbers</li>
+            <li><span>5</span> Source is inside the freshness window</li>
+            <li><span>6</span> Source is primary, not a forum or blog</li>
+          </ul>
+          <div class="gate-footer">
+            <span class="fail-chip"><svg><use href="#i-x"></use></svg> any failure → refuse or flag</span>
+          </div>
+        </aside>
+      </section>
+
+      <section class="workspace" id="workspace" aria-labelledby="chooseHeading">
+        <div class="section-head">
+          <h2 id="chooseHeading"><span class="step-num">01</span> Choose a service</h2>
+          <span class="hint">Synthetic Atlasia corpus · all documents clearly marked</span>
+        </div>
+        <div class="task-grid" id="taskGrid" role="radiogroup" aria-label="Application task">
+          <div class="task-skeleton"></div><div class="task-skeleton"></div><div class="task-skeleton"></div><div class="task-skeleton"></div>
+        </div>
+
+        <form id="runForm" class="composer" novalidate>
+          <div class="composer-head">
+            <label for="query"><span class="step-num">02</span> Ask for a checklist</label>
+            <span class="char-count" id="charCount">0 / 500</span>
+          </div>
+          <div class="input-wrap">
+            <textarea id="query" rows="3" maxlength="500" required
+              placeholder="Create a checklist for renewing my passport."></textarea>
+            <div class="input-glow" aria-hidden="true"></div>
+          </div>
+          <div class="mode-row">
+            <div class="segmented" id="modeGroup" role="group" aria-label="Agent mode">
+              <button type="button" data-mode="evidence_first" class="active">
+                <svg><use href="#i-shield"></use></svg> Evidence-first
+              </button>
+              <button type="button" data-mode="baseline">
+                <svg><use href="#i-spark"></use></svg> Baseline
+              </button>
+              <button type="button" data-mode="compare">
+                <svg><use href="#i-scale"></use></svg> Compare both
+              </button>
+            </div>
+            <button type="submit" class="primary-btn" id="runBtn">
+              <span class="spinner" hidden></span>
+              <svg class="btn-icon"><use href="#i-play"></use></svg>
+              <span class="btn-label">Run agent</span>
+              <kbd>⌘ ↵</kbd>
+            </button>
+          </div>
+          <div class="samples" id="samples"></div>
+          <p class="privacy-note">
+            <svg><use href="#i-shield"></use></svg>
+            No personal data. Requests containing emails, phone numbers, or identity numbers are blocked before the model sees them.
+          </p>
+          <p class="run-status" id="runStatus" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section class="results" id="results" hidden aria-live="polite" aria-labelledby="resultsTitle">
+        <div class="section-head results-head">
+          <h2 id="resultsTitle"><span class="step-num">03</span> Agent result</h2>
+          <div class="result-actions">
+            <button class="ghost-btn small" id="copyTrace" type="button">
+              <svg><use href="#i-copy"></use></svg> Copy trace ID
+            </button>
+            <button class="ghost-btn small" id="newRun" type="button">New run</button>
+          </div>
+        </div>
+        <div id="resultBody"></div>
+      </section>
+
+      <section class="tabs-section" id="lab">
+        <div class="tabs" role="tablist" aria-label="Evaluation and corpus">
+          <button role="tab" id="tab-benchmark" aria-controls="benchmarkPanel" aria-selected="true" data-tab="benchmark">
+            <svg><use href="#i-scale"></use></svg> Benchmark
+          </button>
+          <button role="tab" id="tab-corpus" aria-controls="corpusPanel" aria-selected="false" data-tab="corpus">
+            <svg><use href="#i-layers"></use></svg> Corpus &amp; cases
+          </button>
+          <button role="tab" id="tab-how" aria-controls="howPanel" aria-selected="false" data-tab="how">
+            <svg><use href="#i-route"></use></svg> How it works
+          </button>
+        </div>
+
+        <div id="benchmarkPanel" class="tab-panel" role="tabpanel" aria-labelledby="tab-benchmark">
+          <div class="panel-head">
+            <div>
+              <h2>The same audit, both agents</h2>
+              <p>The benchmark calls the real pipeline — same verifier, same trace. 10 cases, 5 in scope and 5 that require refusal.</p>
+            </div>
+            <button class="primary-btn compact" id="runBenchmark" type="button">
+              <span class="spinner" hidden></span>
+              <svg class="btn-icon"><use href="#i-play"></use></svg>
+              <span class="btn-label">Run benchmark</span>
+            </button>
+          </div>
+          <div id="benchmarkBody">
+            <div class="empty-state">
+              <div class="empty-icon"><svg><use href="#i-scale"></use></svg></div>
+              <p>Run the benchmark to compare a confident baseline against the evidence gate.</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="corpusPanel" class="tab-panel" role="tabpanel" aria-labelledby="tab-corpus" hidden>
+          <div class="panel-head">
+            <div>
+              <h2>Synthetic corpus</h2>
+              <p>A fictional country, fictional agencies, and reserved <code>.invalid</code> URLs. Every document is marked synthetic.</p>
+            </div>
+          </div>
+          <div id="corpusBody" class="corpus-body"></div>
+          <div id="casesBody"></div>
+        </div>
+
+        <div id="howPanel" class="tab-panel" role="tabpanel" aria-labelledby="tab-how" hidden>
+          <div class="how-grid">
+            <article class="how-card">
+              <span class="how-kicker">01 · The failure</span>
+              <h3>Confidence is not evidence</h3>
+              <p>The baseline agent answers from model memory with no retrieval. It sounds right: fees, photos, processing times. The audit then finds fabricated citations, a superseded revision, and a plausible requirement that appears nowhere in the corpus.</p>
+              <div class="mini-flow">
+                <span class="mini-node red">chat</span><i></i><span class="mini-node red">unsupported ×3</span><i></i><span class="mini-node red">shown to user</span>
+              </div>
+            </article>
+            <article class="how-card">
+              <span class="how-kicker">02 · The fix</span>
+              <h3>Retrieve, quote, verify, refuse</h3>
+              <p>The evidence-first agent retrieves passages, extracts requirements with verbatim quotes, and audits each one. Requirements that fail are removed from the checklist and surfaced as explicit refusals instead of guesses.</p>
+              <div class="mini-flow">
+                <span class="mini-node teal">retrieve</span><i></i><span class="mini-node teal">audit</span><i></i><span class="mini-node teal">8 verified</span><i></i><span class="mini-node amber">1 refused</span>
+              </div>
+            </article>
+            <article class="how-card">
+              <span class="how-kicker">03 · The observation</span>
+              <h3>One trace, every decision</h3>
+              <p>Sentry Agent Tracing records the agent, each model call, each tool call, and each claim check as nested spans with token usage, latency, and evidence attributes. Unsupported claims become grouped Sentry issues; the benchmark is a single trace with every case inside it.</p>
+              <div class="mini-flow">
+                <span class="mini-node violet">invoke_agent</span><i></i><span class="mini-node violet">chat</span><i></i><span class="mini-node violet">audit_claims</span><i></i><span class="mini-node violet">verify_claim_evidence</span>
+              </div>
+            </article>
+          </div>
+
+          <div class="status-legend">
+            <h3>Status meanings</h3>
+            <div class="legend-grid">
+              <div class="legend-item"><span class="status-pill verified">VERIFIED</span><p>A current primary source contains the quote verbatim, and the quote supports the claim without adding details.</p></div>
+              <div class="legend-item"><span class="status-pill unsupported">UNSUPPORTED</span><p>No resolvable source, missing quote, or the quote does not appear in the cited source. The evidence-first agent refuses it.</p></div>
+              <div class="legend-item"><span class="status-pill stale">STALE</span><p>The passage exists, but the source is superseded or outside the 18-month freshness window.</p></div>
+              <div class="legend-item"><span class="status-pill review">NEEDS_REVIEW</span><p>The quote is real but weak: unofficial, optional, too short, or the claim adds numbers the passage does not contain.</p></div>
+            </div>
+          </div>
+
+          <div class="trace-anatomy">
+            <div class="anatomy-copy">
+              <h3>What to look for in Sentry</h3>
+              <ol>
+                <li><code>invoke_agent ProofRoute Evidence Agent</code> — the full run, mode and task attributes.</li>
+                <li><code>chat …</code> — model, prompt, response, token usage, and latency per call.</li>
+                <li><code>execute_tool search_synthetic_corpus</code> — retrieval confidence and source documents.</li>
+                <li><code>execute_tool verify_claim_evidence</code> — one span per claim, with status, failed checks, and the asserted-vs-evidence confidence gap. Unsupported claims are span errors.</li>
+                <li>Grouped issues — baseline unsupported claims are errors; guardrail-blocked claims are warnings.</li>
+                <li>Metrics — <code>proofroute.grounding_rate</code>, <code>proofroute.overconfidence_gap</code>, and <code>proofroute.refusals</code>.</li>
+              </ol>
+            </div>
+            <div class="anatomy-trace" aria-label="Illustrative trace shape">
+              <div class="anatomy-head"><span class="dot live"></span> trace shape <span>illustrative</span></div>
+              <div class="anatomy-row depth-0"><span class="a-op agent">agent</span><span>invoke_agent</span><span class="a-ms">142 ms</span></div>
+              <div class="anatomy-row depth-1"><span class="a-op tool">tool</span><span>search_synthetic_corpus</span><span class="a-ms">4 ms</span></div>
+              <div class="anatomy-row depth-1"><span class="a-op model">chat</span><span>chat gpt-4o-mini</span><span class="a-ms">118 ms</span></div>
+              <div class="anatomy-row depth-1"><span class="a-op tool">tool</span><span>audit_claims</span><span class="a-ms">12 ms</span></div>
+              <div class="anatomy-row depth-2"><span class="a-op ok">tool</span><span>verify_claim_evidence · C1</span><span class="a-ms">1 ms</span></div>
+              <div class="anatomy-row depth-2"><span class="a-op bad">tool</span><span>verify_claim_evidence · C10</span><span class="a-ms">1 ms</span></div>
+              <div class="anatomy-row depth-2 note">→ unsupported: no source · refused</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="history-section">
+        <div class="section-head">
+          <h2><span class="step-num">04</span> Recent traces</h2>
+          <span class="hint">local mirror · Sentry is the system of record</span>
+        </div>
+        <div id="historyList" class="history-list">
+          <div class="empty-line">No runs yet. Pick a task above.</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-brand">
+        <svg><use href="#i-route"></use></svg>
+        <span>ProofRoute</span>
+        <span class="footer-ver" id="footerVersion">v1.0.0</span>
+      </div>
+      <p>
+        This is a technical demonstration using synthetic/public documents. It is not official advice.
+        No real user documents or personal data are collected.
+      </p>
+      <div class="footer-links">
+        <a href="/docs" target="_blank" rel="noreferrer">API docs</a>
+        <a href="/api/diagnostics" target="_blank" rel="noreferrer">Diagnostics</a>
+        <button id="runtimeLink" type="button">Runtime</button>
+      </div>
+    </footer>
+  </div>
+
+  <div class="overlay" id="overlay" hidden></div>
+
+  <aside class="drawer" id="drawer" aria-hidden="true" aria-labelledby="drawerTitle" role="dialog">
+    <div class="drawer-head">
+      <div>
+        <span class="drawer-kicker" id="drawerKicker">Span detail</span>
+        <h2 id="drawerTitle">Span</h2>
+      </div>
+      <button class="icon-btn" id="drawerClose" type="button" aria-label="Close span detail"><svg><use href="#i-x"></use></svg></button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-foot">
+      <button class="ghost-btn small" id="copySpan" type="button"><svg><use href="#i-copy"></use></svg> Copy span JSON</button>
+    </div>
+  </aside>
+
+  <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" hidden>
+    <div class="modal-head">
+      <div>
+        <span class="drawer-kicker" id="modalKicker">Source</span>
+        <h2 id="modalTitle">Document</h2>
+      </div>
+      <button class="icon-btn" id="modalClose" type="button" aria-label="Close document"><svg><use href="#i-x"></use></svg></button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/static/app.js?v=1.0.0"></script>
+</body>
+</html>
