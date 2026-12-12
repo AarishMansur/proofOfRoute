@@ -1615,9 +1615,18 @@ def execute_single(
     task_id: str,
     mode: str,
     as_of: Any | None = None,
+    conversation_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     mode = normalize_mode(mode)
-    session = telemetry.new_session(kind="agent", query=query, task_id=task_id, mode=mode)
+    session = telemetry.new_session(
+        kind="agent",
+        query=query,
+        task_id=task_id,
+        mode=mode,
+        conversation_id=conversation_id,
+        user_id=user_id,
+    )
     started = time.perf_counter()
     result = run_agent(
         conn,
@@ -1661,9 +1670,18 @@ def execute_compare(
     query: str,
     task_id: str,
     as_of: Any | None = None,
+    conversation_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     task = TASK_BY_ID[task_id]
-    session = telemetry.new_session(kind="compare", query=query, task_id=task_id, mode="compare")
+    session = telemetry.new_session(
+        kind="compare",
+        query=query,
+        task_id=task_id,
+        mode="compare",
+        conversation_id=conversation_id,
+        user_id=user_id,
+    )
     started = time.perf_counter()
     with telemetry.span(
         session,
