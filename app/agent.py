@@ -19,6 +19,7 @@ extractor, same verifier, one lossy handoff.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -39,7 +40,7 @@ from .llm import (
 )
 from .retrieval import current_requirement_keys, retrieve
 from .seed import TASK_BY_ID, Task
-from .types import Claim, Verdict
+from .types import Claim, ProvenanceReceipt, Verdict
 from .verifier import audit_claim
 
 log = logging.getLogger("proofroute.agent")
@@ -63,6 +64,22 @@ PIPELINE_STAGES = [
     "finalizer",
 ]
 HANDOFF_FIELDS = ["doc_id", "section_id", "quote", "requirement_key"]
+MODE_ALIASES = {"before": "baseline", "after": "evidence_first"}
+_VERSION_BY_MODE = {
+    "baseline": "before",
+    "evidence_first": "after",
+    "compare": "compare",
+    "benchmark": "benchmark",
+}
+
+
+def normalize_mode(mode: str) -> str:
+    """Map the public before/after names onto the canonical internal modes."""
+    return MODE_ALIASES.get(mode, mode)
+
+
+def version_for_mode(mode: str) -> str:
+    return _VERSION_BY_MODE.get(normalize_mode(mode), mode)
 LOSSY_HANDOFF_NOTE = (
     "The handoff packet carried the requirement and source title, but dropped "
     "doc_id, section_id, and the verbatim quote. The finalizer resolved the "
@@ -120,6 +137,13 @@ def _enrich_claims(conn: sqlite3.Connection, claims: list[Claim]) -> None:
                     claim.section_id = section.id
                     claim.requirement_key = claim.requirement_key or section.requirement_key
                     break
+
+
+def _attach_receipts(conn: sqlite3.Connection, claims: list[Claim]) -> None:
+    """Attach a typed provenance receipt to every extracted claim."""
+    for claim in claims:
+        document = db.get_document(conn, claim.doc_id) if claim.doc_id else None
+        claim.receipt = ProvenanceReceipt.from_claim(claim, document)
 
 
 def _claims_from_payload(
@@ -206,6 +230,7 @@ def _call_model(
         "gen_ai.request.temperature": settings.llm_temperature,
         "gen_ai.request.max_tokens": settings.llm_max_tokens,
         "proofroute.llm.purpose": purpose,
+        "proofroute.stage": purpose,
         "proofroute.task.id": task.id,
     }
     if settings.trace_content:
@@ -336,6 +361,13 @@ def _lossy_display_packet(claim: Claim) -> dict[str, Any]:
 
 
 def _claim_from_packet(packet: dict[str, Any]) -> Claim:
+    receipt = None
+    raw_receipt = packet.get("receipt")
+    if isinstance(raw_receipt, dict):
+        allowed = set(ProvenanceReceipt.__dataclass_fields__)
+        receipt = ProvenanceReceipt(
+            **{key: raw_receipt[key] for key in allowed if key in raw_receipt}
+        )
     return Claim(
         id=_text(packet.get("id"), 20) or "C?",
         requirement=_text(packet.get("requirement"), 240),
@@ -358,7 +390,86 @@ def _claim_from_packet(packet: dict[str, Any]) -> Claim:
         ),
         origin=_text(packet.get("origin"), 40) or "retrieval",
         provenance_note=_text(packet.get("provenance_note"), 500) or None,
+        receipt=receipt,
     )
+
+
+def serialize_claims(claims: list[Claim]) -> list[dict[str, Any]]:
+    """Serialize claims (with their provenance receipts) into packets."""
+    return [claim.to_dict() for claim in claims]
+
+
+def drop_provenance_field(
+    packets: list[dict[str, Any]], field: str = "evidence_hash"
+) -> list[dict[str, Any]]:
+    """Deterministically remove one provenance field from every packet."""
+    dropped = copy.deepcopy(packets)
+    for packet in dropped:
+        receipt = packet.get("receipt")
+        if not isinstance(receipt, dict):
+            continue
+        if field == "evidence_hash":
+            receipt["evidence_hash"] = ""
+        elif field == "source_id":
+            receipt["source_id"] = ""
+            packet["doc_id"] = None
+        elif field == "section_id":
+            receipt["section_id"] = ""
+            packet["section_id"] = None
+        elif field == "quote":
+            receipt["evidence_text"] = ""
+            receipt["evidence_hash"] = ""
+            packet["quote"] = None
+        else:
+            raise ValueError(f"Unknown provenance field: {field}")
+    return dropped
+
+
+def deserialize_claims(packets: list[dict[str, Any]]) -> list[Claim]:
+    return [_claim_from_packet(packet) for packet in packets]
+
+
+def handoff_claims(claims: list[Claim], version: str) -> list[Claim]:
+    """Pure provenance handoff shared by both versions.
+
+    The before version deterministically drops the evidence hash during
+    serialization; the after version preserves every receipt field.  Neither
+    path uses randomness, and neither raises on the damaged receipt — the
+    verifier is what catches it in the after version.
+    """
+    packets = serialize_claims(claims)
+    if version_for_mode(version) == "before":
+        packets = drop_provenance_field(packets, "evidence_hash")
+    return deserialize_claims(packets)
+
+
+plan_request = _plan_request
+
+
+def verify_claims(
+    conn: sqlite3.Connection, claims: list[Claim], as_of: Any = None
+) -> list[Verdict]:
+    """Run the independent verifier over claims (used outside the live spans)."""
+    return [audit_claim(conn, claim, as_of=as_of) for claim in claims]
+
+
+def build_action_plan(checklist: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Turn the finalized checklist into an ordered, executable action plan."""
+    plan = []
+    for index, item in enumerate(checklist, start=1):
+        claim = item.get("claim") or {}
+        receipt = (item.get("evidence") or {}).get("receipt") or {}
+        plan.append(
+            {
+                "step": index,
+                "claim_id": claim.get("id"),
+                "requirement": item.get("requirement"),
+                "status": item.get("status"),
+                "source_id": receipt.get("source_id") or claim.get("doc_id"),
+                "section_id": receipt.get("section_id") or claim.get("section_id"),
+            }
+        )
+    return plan
 
 
 def _handoff_claims(
@@ -405,8 +516,15 @@ def _handoff_claims(
         status="error" if mode == "baseline" else None,
     ) as handle:
         if mode == "evidence_first":
-            packets = [claim.to_dict() for claim in claims]
-            rehydrated = [_claim_from_packet(packet) for packet in packets]
+            packets = serialize_claims(claims)
+            rehydrated = deserialize_claims(packets)
+            source_receipts = [
+                claim.receipt
+                for claim in rehydrated
+                if claim.receipt is not None and claim.origin != "prior_knowledge"
+            ]
+            receipts_complete = sum(1 for receipt in source_receipts if receipt.complete)
+            receipts = source_receipts
             report = {
                 "mode": "provenance_preserved",
                 "claims_in": len(claims),
@@ -420,6 +538,14 @@ def _handoff_claims(
                 "doc_ids_recovered_by_title": 0,
                 "quotes_recovered": 0,
                 "silent": False,
+                "version": "after",
+                "evidence_hash_dropped": False,
+                "receipt_fields_dropped": [],
+                "receipts_complete": receipts_complete,
+                "receipts_validated": bool(receipts) and receipts_complete == len(receipts),
+                "provenance_completeness": (
+                    round(receipts_complete / len(receipts), 3) if receipts else 0.0
+                ),
                 "note": "The handoff preserved the extractor's structured provenance.",
             }
         else:
@@ -430,21 +556,22 @@ def _handoff_claims(
                 doc_id = _resolve_citation(conn, original.source_title)
                 if doc_id:
                     recovered += 1
-                rehydrated.append(
-                    Claim(
-                        id=original.id,
-                        requirement=original.requirement,
-                        reason=original.reason,
-                        asserted_confidence=original.asserted_confidence,
-                        doc_id=doc_id,
-                        section_id=None,
-                        quote=None,
-                        source_title=original.source_title,
-                        requirement_key=None,
-                        origin=original.origin,
-                        provenance_note=LOSSY_HANDOFF_NOTE,
-                    )
+                claim = Claim(
+                    id=original.id,
+                    requirement=original.requirement,
+                    reason=original.reason,
+                    asserted_confidence=original.asserted_confidence,
+                    doc_id=doc_id,
+                    section_id=None,
+                    quote=None,
+                    source_title=original.source_title,
+                    requirement_key=None,
+                    origin=original.origin,
+                    provenance_note=LOSSY_HANDOFF_NOTE,
                 )
+                document = db.get_document(conn, doc_id) if doc_id else None
+                claim.receipt = ProvenanceReceipt.from_claim(claim, document)
+                rehydrated.append(claim)
             report = {
                 "mode": "lossy_display_packet",
                 "claims_in": len(claims),
@@ -458,6 +585,12 @@ def _handoff_claims(
                 "doc_ids_recovered_by_title": recovered,
                 "quotes_recovered": 0,
                 "silent": True,
+                "version": "before",
+                "evidence_hash_dropped": True,
+                "receipt_fields_dropped": ["section_id", "evidence_text", "evidence_hash"],
+                "receipts_complete": 0,
+                "receipts_validated": False,
+                "provenance_completeness": 0.0,
                 "note": (
                     "The display packet carried the requirement and source title only. "
                     "The finalizer recovered document ids by title but had no section id "
@@ -486,6 +619,17 @@ def _handoff_claims(
                 },
             )
 
+        before_receipt = next(
+            (
+                claim.receipt
+                for claim in claims
+                if claim.receipt is not None and claim.origin != "prior_knowledge"
+            ),
+            None,
+        )
+        after_receipt = next(
+            (claim.receipt for claim in rehydrated if claim.receipt is not None), None
+        )
         handle.set_many(
             {
                 "gen_ai.tool.call.result": json.dumps(
@@ -507,6 +651,32 @@ def _handoff_claims(
                 ],
                 "proofroute.handoff.quotes_recovered": report["quotes_recovered"],
                 "proofroute.handoff.silent": report["silent"],
+                "proofroute.version": report["version"],
+                "proofroute.stage": "provenance_handoff",
+                "proofroute.release": telemetry.release_for_mode(mode),
+                "proofroute.provenance.complete": report["receipts_validated"],
+                "proofroute.provenance.loss_detected": report["evidence_hash_dropped"],
+                "proofroute.provenance.missing_fields": json.dumps(
+                    after_receipt.missing_fields() if after_receipt else []
+                ),
+                "proofroute.provenance.source_id_before": (
+                    before_receipt.source_id if before_receipt and before_receipt.source_id else "missing"
+                ),
+                "proofroute.provenance.source_id_after": (
+                    after_receipt.source_id if after_receipt and after_receipt.source_id else "missing"
+                ),
+                "proofroute.provenance.hash_before": (
+                    before_receipt.evidence_hash
+                    if before_receipt and before_receipt.evidence_hash
+                    else "missing"
+                ),
+                "proofroute.provenance.hash_after": (
+                    after_receipt.evidence_hash
+                    if after_receipt and after_receipt.evidence_hash
+                    else "missing"
+                ),
+                "proofroute.provenance.receipts_validated": report["receipts_validated"],
+                "proofroute.provenance.completeness": report["provenance_completeness"],
             }
         )
     return rehydrated, report
@@ -593,6 +763,85 @@ def _policy() -> dict[str, Any]:
     }
 
 
+def finalize_checklist(
+    verdicts: list[Verdict],
+    *,
+    mode: str,
+    task: Task,
+    counts: dict[str, int],
+    model_headline: str | None = None,
+    model_summary: str | None = None,
+) -> dict[str, Any]:
+    """Apply the mode's finalization policy to verifierdicts.
+
+    Baseline presents every claim, including unsupported ones (that is the
+    silent failure).  The after version never lets an unverifiable claim
+    reach the checklist: UNSUPPORTED items are withheld for review.
+    """
+    mode = normalize_mode(mode)
+    if mode == "baseline":
+        checklist = [_verdict_item(v) for v in verdicts]
+        summary = model_summary or f"Checklist for {task.title.lower()}."
+        summary += (
+            f" Independent audit: {counts['VERIFIED']} verified, "
+            f"{counts['STALE']} stale, {counts['UNSUPPORTED']} unsupported, "
+            f"{counts['NEEDS_REVIEW']} "
+            f"{'needs' if counts['NEEDS_REVIEW'] == 1 else 'need'} review."
+        )
+        return {
+            "checklist": checklist,
+            "refused_items": [],
+            "refused": False,
+            "refusal": None,
+            "headline": f"{task.short} checklist",
+            "summary": summary,
+        }
+
+    checklist = [_verdict_item(v) for v in verdicts if v.status != "UNSUPPORTED"]
+    refused_items = [_verdict_item(v) for v in verdicts if v.status == "UNSUPPORTED"]
+    refused = not checklist
+    headline = model_headline or f"{task.short} checklist under evidence review"
+    if refused:
+        summary = (
+            "No candidate requirement survived verification, so the agent refused to "
+            "produce a checklist."
+        )
+        refusal = {
+            "reason": "Every candidate requirement failed evidence verification.",
+            "confidence": round(
+                sum(v.evidence_confidence for v in verdicts) / max(1, len(verdicts)),
+                3,
+            ),
+            "uncovered_terms": [],
+            "hard_terms": [],
+            "suggestions": list(task.samples[:2]),
+            "what_would_help": (
+                "Retry with a request the selected corpus covers, or add a public source "
+                "document to the corpus."
+            ),
+        }
+    else:
+        refused_n = len(refused_items)
+        stale_n = counts["STALE"]
+        review_n = counts["NEEDS_REVIEW"]
+        summary = (
+            f"{counts['VERIFIED']} of {counts['total']} candidate requirements were verified "
+            f"against current primary sources. "
+            f"{refused_n} unsupported claim{' was' if refused_n == 1 else 's were'} refused; "
+            f"{stale_n} source{' is' if stale_n == 1 else 's are'} stale and "
+            f"{review_n} {'needs' if review_n == 1 else 'need'} human review."
+        )
+        refusal = None
+    return {
+        "checklist": checklist,
+        "refused_items": refused_items,
+        "refused": refused,
+        "refusal": refusal,
+        "headline": headline,
+        "summary": summary,
+    }
+
+
 def _refusal_answer(
     task: Task,
     retrieval: Any,
@@ -623,8 +872,10 @@ def _refusal_answer(
         "task_id": task.id,
         "task_title": task.title,
         "mode": mode,
+        "version": version_for_mode(mode),
         "refused": True,
         "refusal": refusal,
+        "action_plan": [],
         "checklist": [],
         "refused_items": [],
         "counts": {
@@ -665,9 +916,12 @@ def run_agent(
     persist: bool = False,
 ) -> dict[str, Any]:
     """Run one agent path inside an existing trace session."""
+    mode = normalize_mode(mode)
     task = TASK_BY_ID[task_id]
     agent_name = "ProofRoute Evidence Agent" if mode == "evidence_first" else "ProofRoute Baseline Agent"
     started = time.perf_counter()
+    span_start = len(session.spans)
+    model_calls = 0
     client = LLMClient()
     fallback_used = False
     usage_in = 0
@@ -681,6 +935,9 @@ def run_agent(
         "gen_ai.request.model": client.model,
         "gen_ai.provider.name": client.provider,
         "proofroute.mode": mode,
+        "proofroute.version": version_for_mode(mode),
+        "proofroute.release": telemetry.release_for_mode(mode),
+        "proofroute.stage": "invoke_agent",
         "proofroute.task.id": task.id,
         "proofroute.task.title": task.title,
         "proofroute.agent.version": AGENT_VERSION,
@@ -709,6 +966,7 @@ def run_agent(
         )
         usage_in += planner_result.input_tokens
         usage_out += planner_result.output_tokens
+        model_calls += 2 if planner_fallback else 1
         fallback_used = fallback_used or planner_fallback
         root.set_many(
             {
@@ -739,6 +997,7 @@ def run_agent(
                         "top_k": 20,
                     }
                 ),
+                "proofroute.stage": "source_retrieval",
                 "proofroute.task.id": task.id,
             },
         ) as tool:
@@ -769,6 +1028,7 @@ def run_agent(
                 "gen_ai.agent.name": agent_name,
                 "gen_ai.tool.name": "check_request_scope",
                 "gen_ai.tool.description": "Guardrail that refuses unsupported requests.",
+                "proofroute.stage": "scope_guard",
                 "gen_ai.tool.call.arguments": json.dumps(
                     {"query": query, "task_id": task_id}
                 ),
@@ -844,6 +1104,7 @@ def run_agent(
             return {
                 "run_id": f"run_{uuid.uuid4().hex[:12]}",
                 "mode": mode,
+                "version": version_for_mode(mode),
                 "task_id": task.id,
                 "query": query,
                 "answer": answer,
@@ -852,6 +1113,14 @@ def run_agent(
                     "grounding_rate": 0.0,
                     "refused": True,
                     "refused_items": 0,
+                    "version": version_for_mode(mode),
+                    "model_calls": model_calls,
+                    "tool_calls": sum(
+                        1
+                        for span in session.spans[span_start:]
+                        if span.get("op") == "gen_ai.execute_tool"
+                    ),
+                    "tokens": {"input": usage_in, "output": usage_out},
                     "coverage": answer["coverage"],
                     "confidence": answer["confidence"],
                     "duration_ms": duration_ms,
@@ -885,6 +1154,7 @@ def run_agent(
         )
         usage_in += result.input_tokens
         usage_out += result.output_tokens
+        model_calls += 2 if extraction_fallback else 1
         fallback_used = fallback_used or extraction_fallback
         if fallback_used:
             root.set("proofroute.llm.fallback", True)
@@ -897,6 +1167,7 @@ def run_agent(
             max_items=settings.max_checklist_items,
         )
         _enrich_claims(conn, claims)
+        _attach_receipts(conn, claims)
         origins: dict[str, int] = {}
         for claim in claims:
             origins[claim.origin] = origins.get(claim.origin, 0) + 1
@@ -904,6 +1175,9 @@ def run_agent(
             "claims": len(claims),
             "with_full_provenance": sum(
                 1 for claim in claims if claim.doc_id and claim.section_id and claim.quote
+            ),
+            "receipts_complete": sum(
+                1 for claim in claims if claim.receipt is not None and claim.receipt.complete
             ),
             "origins": origins,
         }
@@ -955,6 +1229,7 @@ def run_agent(
                 "gen_ai.tool.call.arguments": json.dumps(
                     {"claims": len(claims), "freshness_months": settings.freshness_months}
                 ),
+                "proofroute.stage": "verification",
                 "proofroute.task.id": task.id,
             },
         ) as audit_span:
@@ -992,6 +1267,8 @@ def run_agent(
                     verdict = audit_claim(conn, claim, as_of=as_of)
                     verdicts.append(verdict)
                     failed = [c.name for c in verdict.checks if not c.passed]
+                    receipt_info = verdict.evidence.get("receipt") or {}
+                    claim_span.set("proofroute.stage", "verification")
                     claim_span.set_many(
                         {
                             "gen_ai.tool.call.result": json.dumps(
@@ -1010,6 +1287,15 @@ def run_agent(
                             "proofroute.checks.failed": json.dumps(failed),
                             "proofroute.checks.passed": sum(1 for c in verdict.checks if c.passed),
                             "proofroute.status.reason": verdict.status_reason,
+                            "proofroute.source.id": receipt_info.get("source_id") or claim.doc_id or "missing",
+                            "proofroute.source.version": receipt_info.get("source_version") or "",
+                            "proofroute.source.evidence_hash": receipt_info.get("evidence_hash") or "missing",
+                            "proofroute.source.hash_matches": bool(receipt_info.get("hash_matches")),
+                            "proofroute.source.freshness": receipt_info.get("freshness") or "unknown",
+                            "proofroute.provenance.complete": bool(receipt_info.get("complete")),
+                            "proofroute.provenance.missing_fields": json.dumps(
+                                receipt_info.get("missing_fields") or []
+                            ),
                         }
                     )
                     if verdict.status == "UNSUPPORTED":
@@ -1053,60 +1339,21 @@ def run_agent(
                 "proofroute.task.id": task.id,
             },
         ) as finalizer_span:
-            if mode == "baseline":
-                checklist = [_verdict_item(v) for v in verdicts]
-                refused_items: list[dict[str, Any]] = []
-                refused = False
-                refusal = None
-                headline = f"{task.short} checklist"
-                summary = model_summary or f"Checklist for {task.title.lower()}."
-                summary += (
-                    f" Independent audit: {counts['VERIFIED']} verified, "
-                    f"{counts['STALE']} stale, {counts['UNSUPPORTED']} unsupported, "
-                    f"{counts['NEEDS_REVIEW']} "
-                    f"{'needs' if counts['NEEDS_REVIEW'] == 1 else 'need'} review."
-                )
-            else:
-                checklist = [
-                    _verdict_item(v) for v in verdicts if v.status != "UNSUPPORTED"
-                ]
-                refused_items = [
-                    _verdict_item(v) for v in verdicts if v.status == "UNSUPPORTED"
-                ]
-                refused = not checklist
-                headline = model_headline or f"{task.short} checklist under evidence review"
-                if refused:
-                    summary = (
-                        "No candidate requirement survived verification, so the agent refused to "
-                        "produce a checklist."
-                    )
-                    refusal = {
-                        "reason": "Every candidate requirement failed evidence verification.",
-                        "confidence": round(
-                            sum(v.evidence_confidence for v in verdicts)
-                            / max(1, len(verdicts)),
-                            3,
-                        ),
-                        "uncovered_terms": [],
-                        "hard_terms": [],
-                        "suggestions": list(task.samples[:2]),
-                        "what_would_help": (
-                            "Retry with a request the selected corpus covers, or add a public source "
-                            "document to the corpus."
-                        ),
-                    }
-                else:
-                    refused_n = len(refused_items)
-                    stale_n = counts["STALE"]
-                    review_n = counts["NEEDS_REVIEW"]
-                    summary = (
-                        f"{counts['VERIFIED']} of {counts['total']} candidate requirements were verified "
-                        f"against current primary sources. "
-                        f"{refused_n} unsupported claim{' was' if refused_n == 1 else 's were'} refused; "
-                        f"{stale_n} source{' is' if stale_n == 1 else 's are'} stale and "
-                        f"{review_n} {'needs' if review_n == 1 else 'need'} human review."
-                    )
-                    refusal = None
+            finalized = finalize_checklist(
+                verdicts,
+                mode=mode,
+                task=task,
+                counts=counts,
+                model_headline=model_headline,
+                model_summary=model_summary,
+            )
+            checklist = finalized["checklist"]
+            refused_items = finalized["refused_items"]
+            refused = finalized["refused"]
+            refusal = finalized["refusal"]
+            headline = finalized["headline"]
+            summary = finalized["summary"]
+            finalizer_span.set("proofroute.stage", "finalizer")
 
             finalizer_span.set_many(
                 {
@@ -1121,6 +1368,36 @@ def run_agent(
                     "proofroute.finalizer.withheld": len(refused_items),
                     "proofroute.finalizer.refused": refused,
                     "proofroute.finalizer.handoff": handoff_report["mode"],
+                    "proofroute.finalizer.blocked": bool(
+                        mode == "evidence_first" and (refused or refused_items)
+                    ),
+                    "proofroute.answer.refused": refused,
+                    "proofroute.provenance.loss_detected": handoff_report[
+                        "evidence_hash_dropped"
+                    ],
+                }
+            )
+
+        with telemetry.span(
+            session,
+            "gen_ai.execute_tool",
+            "execute_tool build_action_plan",
+            {
+                "sentry.op": "gen_ai.execute_tool",
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.agent.name": agent_name,
+                "gen_ai.tool.name": "build_action_plan",
+                "gen_ai.tool.description": "Order the finalized checklist into an executable action plan.",
+                "gen_ai.tool.call.arguments": json.dumps({"items": len(checklist)}),
+                "proofroute.stage": "build_action_plan",
+                "proofroute.task.id": task.id,
+            },
+        ) as plan_span:
+            action_plan = build_action_plan(checklist)
+            plan_span.set_many(
+                {
+                    "gen_ai.tool.call.result": json.dumps({"steps": len(action_plan)}),
+                    "proofroute.action_plan.steps": len(action_plan),
                 }
             )
 
@@ -1130,6 +1407,8 @@ def run_agent(
             "task_id": task.id,
             "task_title": task.title,
             "mode": mode,
+            "version": version_for_mode(mode),
+            "action_plan": action_plan,
             "refused": refused,
             "refusal": refusal,
             "checklist": checklist,
@@ -1182,6 +1461,14 @@ def run_agent(
                 "proofroute.claims.stale": counts["STALE"],
                 "proofroute.claims.needs_review": counts["NEEDS_REVIEW"],
                 "proofroute.grounding.rate": grounding_rate,
+                "proofroute.version": version_for_mode(mode),
+                "proofroute.provenance_losses": handoff_report["provenance_lost"],
+                "proofroute.provenance_completeness": handoff_report[
+                    "provenance_completeness"
+                ],
+                "proofroute.finalizer.blocked": bool(
+                    mode == "evidence_first" and (refused or refused_items)
+                ),
                 "proofroute.coverage.rate": coverage["rate"],
                 "proofroute.confidence.asserted_mean": confidence["asserted_mean"],
                 "proofroute.confidence.evidence_mean": confidence["evidence_mean"],
@@ -1250,6 +1537,7 @@ def run_agent(
         return {
             "run_id": f"run_{uuid.uuid4().hex[:12]}",
             "mode": mode,
+            "version": version_for_mode(mode),
             "task_id": task.id,
             "query": query,
             "answer": answer,
@@ -1258,6 +1546,15 @@ def run_agent(
                 "grounding_rate": grounding_rate,
                 "refused": refused,
                 "refused_items": len(refused_items),
+                "version": version_for_mode(mode),
+                "provenance_losses": handoff_report["provenance_lost"],
+                "provenance_completeness": handoff_report["provenance_completeness"],
+                "model_calls": model_calls,
+                "tool_calls": sum(
+                    1
+                    for span in session.spans[span_start:]
+                    if span.get("op") == "gen_ai.execute_tool"
+                ),
                 "coverage": coverage,
                 "confidence": confidence,
                 "duration_ms": duration_ms,
@@ -1297,6 +1594,7 @@ def _run_record(
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "task_id": task_id,
         "mode": mode,
+        "version": version_for_mode(mode),
         "query": query,
         "trace_id": session.trace_id,
         "group_id": group_id,
@@ -1318,6 +1616,7 @@ def execute_single(
     mode: str,
     as_of: Any | None = None,
 ) -> dict[str, Any]:
+    mode = normalize_mode(mode)
     session = telemetry.new_session(kind="agent", query=query, task_id=task_id, mode=mode)
     started = time.perf_counter()
     result = run_agent(
@@ -1421,6 +1720,12 @@ def execute_compare(
             ),
             "handoff_fields_dropped_baseline": b_handoff.get("fields_dropped", []),
             "handoff_fields_dropped_evidence": e_handoff.get("fields_dropped", []),
+            "provenance_losses_before": b_handoff.get("provenance_lost", 0),
+            "provenance_losses_after": e_handoff.get("provenance_lost", 0),
+            "provenance_completeness_before": b_handoff.get("provenance_completeness", 0.0),
+            "provenance_completeness_after": e_handoff.get("provenance_completeness", 0.0),
+            "median_latency_before": b.get("duration_ms", 0),
+            "median_latency_after": e.get("duration_ms", 0),
         }
         refused_n = len(evidence["answer"]["refused_items"])
         summary = (
@@ -1434,6 +1739,7 @@ def execute_compare(
             "task_id": task.id,
             "task_title": task.title,
             "mode": "compare",
+            "version": "compare",
             "baseline": baseline["answer"],
             "evidence_first": evidence["answer"],
             "comparison": comparison,
