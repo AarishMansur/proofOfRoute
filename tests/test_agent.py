@@ -98,3 +98,53 @@ def test_out_of_scope_request_is_refused_before_generation(conn):
     assert answer["provenance"]["retrieval"]["in_scope"] is False
 
 
+def test_baseline_does_not_refuse_the_same_out_of_scope_request(conn):
+    result, _ = _run(
+        conn,
+        query="Can I get a same-day passport at the Atlasia embassy in another country?",
+        mode="baseline",
+    )
+    answer = result["answer"]
+
+    assert answer["refused"] is False
+    assert answer["counts"]["total"] == 8
+    assert len(answer["checklist"]) == 8
+
+
+def test_each_run_gets_its_own_trace_id(conn):
+    _, first = _run(conn)
+    _, second = _run(conn)
+
+    assert first.trace_id != second.trace_id
+    assert len(first.trace_id) == 32
+    assert len(second.trace_id) == 32
+
+
+def test_trace_contains_agent_tool_and_verification_spans(conn):
+    _, session = _run(conn)
+    spans = telemetry.public_spans(session)
+    names = [span["name"] for span in spans]
+    ops = [span["op"] for span in spans]
+
+    roots = [span for span in spans if span["parent_span_id"] is None]
+    assert len(roots) == 1
+    assert roots[0]["op"] == "gen_ai.invoke_agent"
+    assert "gen_ai.chat" in ops
+    assert any(name.startswith("execute_tool search_synthetic_corpus") for name in names)
+    assert any(name.startswith("execute_tool check_request_scope") for name in names)
+    assert any(name.startswith("execute_tool audit_claims") for name in names)
+    assert names.count("execute_tool verify_claim_evidence") == 11
+
+    claim_spans = [span for span in spans if span["op"] == "gen_ai.execute_tool" and "proofroute.claim.id" in span["attributes"]]
+    assert len(claim_spans) == 11
+    assert {span["attributes"]["proofroute.claim.status"] for span in claim_spans} == {
+        "VERIFIED",
+        "STALE",
+        "NEEDS_REVIEW",
+        "UNSUPPORTED",
+    }
+    assert all(span["end_ms"] >= span["start_ms"] for span in spans)
+    root = roots[0]
+    assert root["attributes"]["proofroute.mode"] == "evidence_first"
+    assert root["attributes"]["proofroute.claims.verified"] == 8
+    assert root["attributes"]["gen_ai.usage.total_tokens"] > 0
