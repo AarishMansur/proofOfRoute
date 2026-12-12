@@ -90,9 +90,43 @@ def init_sentry() -> dict[str, Any]:
         "environment": settings.sentry_environment,
         "release": settings.sentry_release,
         "traces_sample_rate": settings.sentry_traces_sample_rate,
-        "send_default_pii": settings.sentry_send_pii,
         "debug": settings.sentry_debug,
     }
+    # In SDK 3.x the old ``send_default_pii`` option is gone and every data
+    # category is controlled by ``data_collection``.  Passing the removed
+    # option makes ``init`` raise, so it must not be sent to 3.x clients.
+    if major and major < 3:
+        kwargs["send_default_pii"] = settings.sentry_send_pii
+    # Explicitly opt in to gen_ai inputs/outputs (prompts, responses, tool
+    # calls).  The default is already on in SDK 3.x, but making it explicit
+    # matches the Agent Monitoring setup and keeps the privacy toggle honest.
+    if major == 0 or major >= 2:
+        data_collection: dict[str, Any] = {
+            "gen_ai": {
+                "inputs": bool(settings.trace_content),
+                "outputs": bool(settings.trace_content),
+            },
+            # ``set_user`` supplies an opaque id; never collect emails or IPs.
+            "user_info": True,
+        }
+        if not settings.sentry_send_pii:
+            # Mirror the old "never send PII" default: turn off automatic
+            # cookies, headers, bodies, query strings, DB snapshots and queues.
+            data_collection.update(
+                {
+                    "cookies": {"mode": "off"},
+                    "http_headers": {"request": {"mode": "off"}},
+                    "http_bodies": [],
+                    "url_query_params": {"mode": "off"},
+                    "graphql": {"document": False, "variables": False},
+                    "database_query_data": False,
+                    "queues": False,
+                    "stack_frame_variables": False,
+                    "frame_context_lines": 0,
+                    "mcp": {"inputs": False, "outputs": False},
+                }
+            )
+        kwargs["data_collection"] = data_collection
     # enable_tracing existed in SDK 2.x; in 3.x tracing is always on.
     if major and major < 3:
         kwargs["enable_tracing"] = True
