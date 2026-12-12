@@ -126,6 +126,15 @@ SENTRY_STATUS: dict[str, Any] = {
 }
 
 
+def release_for_mode(mode: str) -> str:
+    """Separate Sentry releases for the before and after versions."""
+    if mode in ("baseline", "before"):
+        return "proofroute@before"
+    if mode in ("evidence_first", "after"):
+        return "proofroute@after"
+    return settings.sentry_release
+
+
 def _tracing_enabled() -> bool:
     """True only after a successful Sentry SDK init with a DSN.
 
@@ -224,6 +233,7 @@ def span(
     """Create a Sentry span and a matching local mirror record."""
     attrs = _clean_attributes(attributes)
     attrs.setdefault("sentry.op", op)
+    attrs.setdefault("proofroute.release", release_for_mode(session.mode))
     local_span_id = uuid.uuid4().hex[:16]
     parent_span_id = session.parent_id()
     if parent_span_id is None and session.root_span_id is None:
@@ -364,9 +374,14 @@ def capture_message(
     event_id: str | None = None
     try:  # pragma: no cover - requires a configured DSN
         with sentry_sdk.new_scope() as scope:
+            try:
+                scope.set_release(release_for_mode(session.mode))
+            except Exception:  # pragma: no cover - defensive
+                pass
             scope.set_tags(
                 {
                     "proofroute.mode": session.mode,
+                    "proofroute.version": release_for_mode(session.mode).split("@")[-1],
                     "proofroute.task_id": session.task_id,
                     "proofroute.agent.version": AGENT_VERSION,
                     **(tags or {}),
