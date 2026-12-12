@@ -74,15 +74,16 @@
           <h1>Answers with receipts.<br><span class="grad">Or no answer at all.</span></h1>
           <p class="lede">
             ProofRoute turns synthetic government-service documents into an application checklist where every
-            requirement carries a verbatim quote, an effective date, and a verification status. The
-            <strong>baseline</strong> agent shows how confidently a model can invent requirements. The
-            <strong>evidence-first</strong> agent refuses what it cannot prove — and Sentry shows every step of both.
+            requirement carries a verbatim quote, an effective date, and a verification status. Both agents run the
+            same retrieval and extraction pipeline; the <strong>baseline</strong> handoff silently drops the evidence,
+            while the <strong>evidence-first</strong> handoff preserves it — and Sentry shows exactly where the
+            provenance disappears.
           </p>
           <div class="hero-meta" id="heroMeta">
             <span><b>12</b> synthetic documents</span>
             <span><b>10</b> benchmark cases</span>
             <span><b>4</b> evidence statuses</span>
-            <span class="hero-rule">no evidence → no claim</span>
+            <span class="hero-rule">same pipeline · one lossy handoff</span>
           </div>
         </div>
         <aside class="gate-card" aria-label="Evidence gate policy">
@@ -185,7 +186,7 @@
           <div class="panel-head">
             <div>
               <h2>The same audit, both agents</h2>
-              <p>The benchmark calls the real pipeline — same verifier, same trace. 10 cases, 5 in scope and 5 that require refusal.</p>
+              <p>The benchmark calls the real pipeline — same planner, retrieval, extractor, and verifier, all in one trace. The only difference is the provenance handoff. 10 cases, 5 in scope and 5 that require refusal.</p>
             </div>
             <button class="primary-btn compact" id="runBenchmark" type="button">
               <span class="spinner" hidden></span>
@@ -216,26 +217,26 @@
           <div class="how-grid">
             <article class="how-card">
               <span class="how-kicker">01 · The failure</span>
-              <h3>Confidence is not evidence</h3>
-              <p>The baseline agent answers from model memory with no retrieval. It sounds right: fees, photos, processing times. The audit then finds fabricated citations, a superseded revision, and a plausible requirement that appears nowhere in the corpus.</p>
+              <h3>Same evidence, silent handoff loss</h3>
+              <p>The baseline retrieves the same passages and extracts the same requirements as the evidence-first agent. Then its internal handoff keeps the display text and quietly drops the document id, section id, verbatim quote, and requirement key. The checklist still looks complete, but the verifier has nothing left to check.</p>
               <div class="mini-flow">
-                <span class="mini-node red">chat</span><i></i><span class="mini-node red">unsupported ×3</span><i></i><span class="mini-node red">shown to user</span>
+                <span class="mini-node red">retrieve</span><i></i><span class="mini-node red">extract</span><i></i><span class="mini-node red">lossy handoff</span><i></i><span class="mini-node red">unsupported</span>
               </div>
             </article>
             <article class="how-card">
               <span class="how-kicker">02 · The fix</span>
-              <h3>Retrieve, quote, verify, refuse</h3>
-              <p>The evidence-first agent retrieves passages, extracts requirements with verbatim quotes, and audits each one. Requirements that fail are removed from the checklist and surfaced as explicit refusals instead of guesses.</p>
+              <h3>Preserve provenance, then verify</h3>
+              <p>The evidence-first agent hands the verifier the full structured provenance: document id, section id, the verbatim quote, and the requirement key. Each requirement is audited against its own passage. Requirements that fail are removed from the checklist and surfaced as explicit refusals instead of guesses.</p>
               <div class="mini-flow">
-                <span class="mini-node teal">retrieve</span><i></i><span class="mini-node teal">audit</span><i></i><span class="mini-node teal">8 verified</span><i></i><span class="mini-node amber">1 refused</span>
+                <span class="mini-node teal">retrieve</span><i></i><span class="mini-node teal">extract</span><i></i><span class="mini-node teal">lossless handoff</span><i></i><span class="mini-node teal">8 verified</span><i></i><span class="mini-node amber">1 refused</span>
               </div>
             </article>
             <article class="how-card">
               <span class="how-kicker">03 · The observation</span>
               <h3>One trace, every decision</h3>
-              <p>Sentry Agent Tracing records the agent, each model call, each tool call, and each claim check as nested spans with token usage, latency, and evidence attributes. Unsupported claims become grouped Sentry issues; the benchmark is a single trace with every case inside it.</p>
+              <p>Sentry Agent Tracing records the agent, the planner and extractor calls, each tool call, the provenance handoff, and each claim check as nested spans. The baseline handoff span is an error with the dropped fields attached; the evidence-first handoff span round-trips them. Unsupported claims become grouped issues, and the benchmark is a single trace with every case inside it.</p>
               <div class="mini-flow">
-                <span class="mini-node violet">invoke_agent</span><i></i><span class="mini-node violet">chat</span><i></i><span class="mini-node violet">audit_claims</span><i></i><span class="mini-node violet">verify_claim_evidence</span>
+                <span class="mini-node violet">planner</span><i></i><span class="mini-node violet">handoff_provenance</span><i></i><span class="mini-node violet">audit_claims</span><i></i><span class="mini-node violet">finalize_answer</span>
               </div>
             </article>
           </div>
@@ -254,23 +255,27 @@
             <div class="anatomy-copy">
               <h3>What to look for in Sentry</h3>
               <ol>
-                <li><code>invoke_agent ProofRoute Evidence Agent</code> — the full run, mode and task attributes.</li>
-                <li><code>chat …</code> — model, prompt, response, token usage, and latency per call.</li>
-                <li><code>execute_tool search_synthetic_corpus</code> — retrieval confidence and source documents.</li>
-                <li><code>execute_tool verify_claim_evidence</code> — one span per claim, with status, failed checks, and the asserted-vs-evidence confidence gap. Unsupported claims are span errors.</li>
-                <li>Grouped issues — baseline unsupported claims are errors; guardrail-blocked claims are warnings.</li>
-                <li>Metrics — <code>proofroute.grounding_rate</code>, <code>proofroute.overconfidence_gap</code>, and <code>proofroute.refusals</code>.</li>
+                <li><code>invoke_agent ProofRoute Evidence Agent</code> — the full run, mode, task, and shared-pipeline attributes.</li>
+                <li><code>chat …</code> — the planner and extraction calls, with prompt, response, token usage, and latency.</li>
+                <li><code>execute_tool search_synthetic_corpus</code> — retrieval confidence, sections, and source documents.</li>
+                <li><code>execute_tool handoff_provenance</code> — the only intentional difference. The baseline span is an error and lists the dropped fields; the evidence-first span round-trips them.</li>
+                <li><code>execute_tool verify_claim_evidence</code> — one span per claim, with status, failed checks, and the asserted-vs-evidence gap. Unsupported claims are span errors.</li>
+                <li><code>execute_tool finalize_answer</code> — what was presented, what was withheld, and which handoff it used.</li>
+                <li>Grouped issues — baseline unsupported claims are errors; guardrail-blocked claims are warnings. Metrics include <code>proofroute.grounding_rate</code>, <code>proofroute.overconfidence_gap</code>, and <code>proofroute.refusals</code>.</li>
               </ol>
             </div>
             <div class="anatomy-trace" aria-label="Illustrative trace shape">
               <div class="anatomy-head"><span class="dot live"></span> trace shape <span>illustrative</span></div>
               <div class="anatomy-row depth-0"><span class="a-op agent">agent</span><span>invoke_agent</span><span class="a-ms">142 ms</span></div>
+              <div class="anatomy-row depth-1"><span class="a-op model">model</span><span>chat · planner</span><span class="a-ms">9 ms</span></div>
               <div class="anatomy-row depth-1"><span class="a-op tool">tool</span><span>search_synthetic_corpus</span><span class="a-ms">4 ms</span></div>
-              <div class="anatomy-row depth-1"><span class="a-op model">chat</span><span>chat gpt-4o-mini</span><span class="a-ms">118 ms</span></div>
+              <div class="anatomy-row depth-1"><span class="a-op model">model</span><span>chat · extraction</span><span class="a-ms">88 ms</span></div>
+              <div class="anatomy-row depth-1"><span class="a-op bad">tool</span><span>handoff_provenance · fields dropped</span><span class="a-ms">1 ms</span></div>
               <div class="anatomy-row depth-1"><span class="a-op tool">tool</span><span>audit_claims</span><span class="a-ms">12 ms</span></div>
-              <div class="anatomy-row depth-2"><span class="a-op ok">tool</span><span>verify_claim_evidence · C1</span><span class="a-ms">1 ms</span></div>
+              <div class="anatomy-row depth-2"><span class="a-op bad">tool</span><span>verify_claim_evidence · C1</span><span class="a-ms">1 ms</span></div>
               <div class="anatomy-row depth-2"><span class="a-op bad">tool</span><span>verify_claim_evidence · C10</span><span class="a-ms">1 ms</span></div>
-              <div class="anatomy-row depth-2 note">→ unsupported: no source · refused</div>
+              <div class="anatomy-row depth-1"><span class="a-op tool">tool</span><span>finalize_answer</span><span class="a-ms">1 ms</span></div>
+              <div class="anatomy-row depth-2 note">→ no quote in handoff · unsupported</div>
             </div>
           </div>
         </div>
