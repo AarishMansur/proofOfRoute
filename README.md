@@ -58,7 +58,7 @@ The planner and extractor are model calls (or the deterministic synthetic provid
 | Source retrieval | same corpus search | same corpus search |
 | Claim extraction | same extractor output | same extractor output |
 | **Provenance handoff** | **display packet: requirement and source title only; drops `doc_id`, `section_id`, `quote`, `requirement_key`** | **lossless round-trip of the full structured claim** |
-| Verifier | same six checks | same six checks |
+| Verifier | same seven checks | same seven checks |
 | Finalizer | shows every audited item, including unsupported ones | presents verified items, refuses unsupported ones |
 
 The baseline finalizer can still resolve a source title to a document id, so the checklist looks sourced. It cannot recover the section id or the verbatim quote, so the shared verifier has nothing to confirm. That is the bug the trace is built to expose: the evidence was retrieved, but it did not survive the handoff.
@@ -67,7 +67,7 @@ The baseline finalizer can still resolve a source title to a document id, so the
 
 ## The evidence gate
 
-A claim is only `VERIFIED` when all six checks pass:
+A claim is only `VERIFIED` when all seven checks pass:
 
 1. **Source resolves** — the cited document exists in the corpus.
 2. **Section belongs to that source** — the section id is real and belongs to the cited document.
@@ -75,13 +75,14 @@ A claim is only `VERIFIED` when all six checks pass:
 4. **Claim adds no details** — every number and month in the requirement also appears in the quotation, and the passage actually supports the claim.
 5. **Source is current** — the document is not superseded and is inside the 18-month freshness window.
 6. **Source is primary** — official rules and notices are accepted; forums, blogs, and guidance notes are not.
+7. **Provenance receipt is complete** — the typed receipt (`ProvenanceReceipt`) carries source id, revision, section id, evidence text, SHA-256 evidence hash, and effective date; the verifier recomputes the hash and checks it against the claim.
 
 | Failure | Status shown |
 | --- | --- |
 | Missing source, wrong section, or quote not found | `UNSUPPORTED` |
 | Superseded source or outside the freshness window | `STALE` |
 | Unofficial source, optional guidance, short quote, or invented detail | `NEEDS_REVIEW` |
-| All six checks pass | `VERIFIED` |
+| All seven checks pass | `VERIFIED` |
 
 In evidence-first mode, `UNSUPPORTED` claims are removed from the checklist, shown in the refused list, and emitted as a grouped Sentry warning. In baseline mode they stay visible — and are emitted as a Sentry error, because a user was shown an unsupported claim.
 
@@ -106,7 +107,7 @@ Verified local result on 12 December 2026:
 | Claims extracted | **51** | **51** |
 | Provenance preserved / lost | **0 / 46** | **46 / 0** |
 
-The full run produced **233 spans in one trace** in about **115 ms**, using the deterministic synthetic provider.
+The full run produced **243 spans in one trace**, using the deterministic synthetic provider.
 
 Both agents retrieve the same 148 passages and extract the same 51 candidate claims, so the difference is not retrieval quality or generation quality. The baseline handoff preserves provenance for 0 of the 46 source-backed claims; the evidence-first handoff preserves all 46. The five baseline passes are the five refusal cases: it refuses the same out-of-scope requests, but every in-scope checklist it presents is unverifiable.
 
@@ -307,7 +308,7 @@ agent.run_agent  (one shared pipeline)
         ├─ provenance handoff
         │    ├─ evidence_first: lossless structured provenance
         │    └─ baseline: lossy display packet (drops doc_id, section_id, quote, requirement_key)
-        ├─ verifier (same six checks, one span per claim)
+        ├─ verifier (same seven checks, one span per claim)
         └─ finalizer (present or refuse, by mode)
         │
         ▼
@@ -322,7 +323,7 @@ telemetry.py ── Sentry spans, issues, metrics
 | `app/main.py` | FastAPI routes, PII guard, security headers, static app. |
 | `app/agent.py` | Shared pipeline, planner, lossy and lossless handoffs, verifier call, finalizer, refusal handling, coverage, confidence. |
 | `app/retrieval.py` | Deterministic BM25-like retrieval and scope guard. |
-| `app/verifier.py` | The six evidence checks and the four-status taxonomy. |
+| `app/verifier.py` | The seven evidence checks and the four-status taxonomy. |
 | `app/synthetic.py` | Deterministic planner and extractor stand-ins used by both agents. |
 | `app/llm.py` | OpenAI-compatible client with synthetic fallback. |
 | `app/telemetry.py` | Sentry spans, metrics, grouped issues, local mirror. |
@@ -410,7 +411,7 @@ The suite uses a throwaway SQLite database and the deterministic provider, so it
 - retrieval scope guard, refusal paths, and required-key coverage for every task;
 - PII detection and false-positive handling (including ISO dates);
 - evidence-first and baseline counts, shared retrieval and extraction, lossy vs lossless handoff, trace span taxonomy, unique trace ids, and whole-run refusal;
-- the benchmark quality bar and 233-span trace;
+- the benchmark quality bar and 243-span trace;
 - API smoke tests, security headers, run history, trace lookup, and benchmark persistence.
 
 ---
